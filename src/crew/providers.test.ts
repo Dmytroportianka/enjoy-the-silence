@@ -12,6 +12,7 @@ import {
   setPresets,
   setStationRoutes,
 } from "./orchestrator";
+import { looksLikeQuotaLimit } from "./preset";
 import {
   classifyProviderOutcome,
   healthFromOutcomes,
@@ -19,6 +20,7 @@ import {
   parseProviderOutput,
   presetSwitchReason,
   providerInstalled,
+  quotaScopeForRoute,
   suggestedPresets,
   validateRoute,
 } from "./providers";
@@ -46,6 +48,15 @@ describe("provider registry", () => {
     ]);
     expect(PROVIDERS.agy.buildArgs(input)).toContain("--conversation");
     expect(PROVIDERS.agy.buildArgs(input)).toContain("--dangerously-skip-permissions");
+    expect(PROVIDERS.agy.buildArgs(input)).toContain("--effort");
+    expect(
+      PROVIDERS.agy.buildArgs({
+        model: "Gemini 4 Hydrogen (High)",
+        effort: "medium",
+        resumeId: null,
+        prompt: "do it",
+      }),
+    ).not.toContain("--effort");
     expect(PROVIDERS.gemini.buildArgs(input)).toEqual([
       "gemini",
       "-p",
@@ -57,6 +68,25 @@ describe("provider registry", () => {
     ]);
     expect(PROVIDERS.claude.buildArgs(input)).toContain("--resume");
     expect(PROVIDERS.codex.buildArgs(input)[0]).toBe("codex");
+    expect(
+      PROVIDERS.opencode.buildArgs({
+        model: "opencode/deepseek-v4.1-flash",
+        effort: "high",
+        resumeId: "sess-9",
+        prompt: "do it",
+      }),
+    ).toEqual([
+      "opencode",
+      "run",
+      "--auto",
+      "--model",
+      "opencode/deepseek-v4.1-flash",
+      "do it",
+    ]);
+    expect(PROVIDERS.opencode.suggestedModels).toContain("opencode/deepseek-v4.1-flash");
+    expect(PROVIDERS.opencode.suggestedModels).toContain("opencode-go/beam-free");
+    expect(PROVIDERS.opencode.judgmentModel).toBe("opencode/deepseek-v4.1-flash");
+    expect(PROVIDERS.opencode.executionModel).toBe("opencode/deepseek-v4.1-flash");
   });
   test("installed detection is a PATH fact", () => {
     const dir = mkdtempSync(join(tmpdir(), "prov-"));
@@ -137,7 +167,7 @@ describe("provider registry", () => {
 
 // biome-ignore lint/complexity/noExcessiveLinesPerFunction: preset quota/critical scenarios share one ordered-routing fixture
 describe("quota failover (preset swap)", () => {
-  const routesWithBuilder = (provider: "muse" | "agy", model: string) => ({
+  const routesWithBuilder = (provider: "muse" | "agy" | "opencode", model: string) => ({
     ...getStationRoutes(),
     builder: {
       provider,
@@ -375,6 +405,244 @@ describe("quota failover (preset swap)", () => {
       });
       expect(note.status).toBe("failed");
       expect(note.summary.startsWith("quota:")).toBe(true);
+    } finally {
+      setPresets(beforePresets, beforeActive);
+    }
+  }, 60_000);
+
+  test("muse quota failure swaps to the opencode deepseek backup preset", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "failover-opencode-"));
+    const store = new FactoryStore(dir);
+    const quotaStub = join(dir, "quota-stub.ts");
+    const okStub = join(dir, "ok-stub.ts");
+    writeFileSync(
+      quotaStub,
+      `console.error("429 usage limit exceeded, quota resets tomorrow"); process.exit(1);`,
+    );
+    writeFileSync(okStub, `console.log("opencode backup did the work");`);
+    const beforePresets = getPresets();
+    const beforeActive = getActivePresetId();
+    setPresets(
+      [
+        {
+          id: "default",
+          name: "Muse — judgment & build (Meta)",
+          routes: routesWithBuilder("muse", "muse-spark-1.3"),
+        },
+        {
+          id: "preset-opencode",
+          name: "OpenCode — DeepSeek V4.1 Flash (backup)",
+          routes: routesWithBuilder("opencode", "opencode/deepseek-v4.1-flash"),
+        },
+      ],
+      "default",
+    );
+    try {
+      const card: JobCard = {
+        id: "builder",
+        jobId: "j1",
+        role: "builder",
+        task: "do it",
+        worktree: dir,
+        constraints: [],
+        gates: [],
+      };
+      await store.writeCard(card);
+      const note = await runStation(card, {
+        store,
+        providerCommands: {
+          muse: [
+            "bun",
+            quotaStub,
+          ],
+          opencode: [
+            "bun",
+            okStub,
+          ],
+        },
+      });
+      expect(note.status).toBe("done");
+      expect(note.provider).toBe("opencode");
+      expect(getActivePresetId()).toBe("preset-opencode");
+    } finally {
+      setPresets(beforePresets, beforeActive);
+    }
+  }, 60_000);
+
+  test("suggested presets include opencode deepseek, opencode free, and agy", () => {
+    const suggestions = suggestedPresets([
+      "muse",
+      "opencode",
+      "agy",
+    ]);
+    const backup = suggestions.find((s) => s.id === "preset-opencode");
+    expect(backup?.routes.builder).toEqual({
+      provider: "opencode",
+      model: "opencode/deepseek-v4.1-flash",
+      effort: "medium",
+    });
+    expect(backup?.routes.planner.provider).toBe("opencode");
+    const free = suggestions.find((s) => s.id === "preset-opencode-free");
+    expect(free?.routes.builder.model).toBe("opencode-go/beam-free");
+    const agy = suggestions.find((s) => s.id === "preset-agy");
+    expect(agy?.routes.planner.model).toBe("Gemini 4 Hydrogen (High)");
+    expect(agy?.routes.builder.model).toBe("Gemini 4 Hydrogen (Medium)");
+  });
+
+  test("opencode quota scope separates opencode-go from opencode and catches insufficient balance", () => {
+    expect(
+      quotaScopeForRoute({
+        provider: "opencode",
+        model: "opencode/deepseek-v4.1-flash",
+        effort: "medium",
+      }),
+    ).toBe("opencode:opencode");
+    expect(
+      quotaScopeForRoute({
+        provider: "opencode",
+        model: "opencode-go/beam-free",
+        effort: "medium",
+      }),
+    ).toBe("opencode:opencode-go");
+    expect(
+      looksLikeQuotaLimit(
+        "",
+        "Error: Insufficient balance. This request is pay-as-you-go, billed to OpenCode Models credits.",
+      ),
+    ).toBe(true);
+  });
+
+  test("chained failover: opencode balance failure falls through to agy and separates opencode-go scope", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "failover-chain-"));
+    const store = new FactoryStore(dir);
+    const quotaStub = join(dir, "quota-stub.ts");
+    const balanceStub = join(dir, "balance-stub.ts");
+    const okStub = join(dir, "ok-stub.ts");
+    writeFileSync(quotaStub, `console.error("429 usage limit exceeded"); process.exit(1);`);
+    writeFileSync(
+      balanceStub,
+      `console.error("Error: Insufficient balance. Top up credits."); process.exit(1);`,
+    );
+    writeFileSync(okStub, `console.log("agy backup completed");`);
+    const beforePresets = getPresets();
+    const beforeActive = getActivePresetId();
+    setPresets(
+      [
+        {
+          id: "default",
+          name: "Muse — judgment & build (Meta)",
+          routes: routesWithBuilder("muse", "muse-spark-1.3"),
+        },
+        {
+          id: "preset-opencode",
+          name: "OpenCode — DeepSeek V4.1 Flash (backup)",
+          routes: routesWithBuilder("opencode", "opencode/deepseek-v4.1-flash"),
+        },
+        {
+          id: "preset-agy",
+          name: "Gemini (agy) — everything",
+          routes: routesWithBuilder("agy", "Gemini 4 Hydrogen (Medium)"),
+        },
+        {
+          id: "preset-opencode-free",
+          name: "OpenCode — Free LLM (beam-free)",
+          routes: routesWithBuilder("opencode", "opencode-go/beam-free"),
+        },
+      ],
+      "default",
+    );
+    try {
+      const card: JobCard = {
+        id: "builder",
+        jobId: "j1",
+        role: "builder",
+        task: "do it",
+        worktree: dir,
+        constraints: [],
+        gates: [],
+      };
+      await store.writeCard(card);
+      const note = await runStation(card, {
+        store,
+        providerCommands: {
+          muse: [
+            "bun",
+            quotaStub,
+          ],
+          opencode: [
+            "bun",
+            balanceStub,
+          ],
+          agy: [
+            "bun",
+            okStub,
+          ],
+        },
+      });
+      expect(note.status).toBe("done");
+      expect(note.provider).toBe("agy");
+      expect(getActivePresetId()).toBe("preset-agy");
+      expect(await store.providerQuotaUntil("opencode:opencode")).not.toBe("");
+      expect(await store.providerQuotaUntil("opencode:opencode-go")).toBe("");
+    } finally {
+      setPresets(beforePresets, beforeActive);
+    }
+  }, 60_000);
+
+  test("stuck on the last preset with a dead model falls back to an earlier preset on provider error", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "failover-wrap-"));
+    const store = new FactoryStore(dir);
+    const deadStub = join(dir, "dead-stub.ts");
+    const okStub = join(dir, "ok-stub.ts");
+    writeFileSync(
+      deadStub,
+      `console.error("Error: Model unavailable: opencode-go/beam-free"); process.exit(1);`,
+    );
+    writeFileSync(okStub, `console.log("muse fallback did the work");`);
+    const beforePresets = getPresets();
+    const beforeActive = getActivePresetId();
+    setPresets(
+      [
+        {
+          id: "default",
+          name: "Muse — judgment & build (Meta)",
+          routes: routesWithBuilder("muse", "muse-spark-1.3"),
+        },
+        {
+          id: "preset-opencode-free",
+          name: "OpenCode — Free LLM (beam-free)",
+          routes: routesWithBuilder("opencode", "opencode-go/beam-free"),
+        },
+      ],
+      "preset-opencode-free",
+    );
+    try {
+      const card: JobCard = {
+        id: "builder",
+        jobId: "j1",
+        role: "builder",
+        task: "do it",
+        worktree: dir,
+        constraints: [],
+        gates: [],
+      };
+      await store.writeCard(card);
+      const note = await runStation(card, {
+        store,
+        providerCommands: {
+          muse: [
+            "bun",
+            okStub,
+          ],
+          opencode: [
+            "bun",
+            deadStub,
+          ],
+        },
+      });
+      expect(note.status).toBe("done");
+      expect(note.provider).toBe("muse");
+      expect(getActivePresetId()).toBe("default");
     } finally {
       setPresets(beforePresets, beforeActive);
     }

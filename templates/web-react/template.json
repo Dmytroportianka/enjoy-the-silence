@@ -1,0 +1,15 @@
+{
+  "id": "web-react",
+  "name": "React + TypeScript (web)",
+  "description": "Vite-style React TypeScript web app",
+  "stack": "npm",
+  "verifyCommand": "npm run verify",
+  "pros": [
+    "Component model and huge ecosystem",
+    "Reusable React skill and hiring familiarity"
+  ],
+  "cons": [
+    "Build tooling and bundle overhead for tiny apps",
+    "More dependencies to maintain than plain TypeScript"
+  ]
+}

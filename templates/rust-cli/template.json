@@ -1,0 +1,15 @@
+{
+  "id": "rust-cli",
+  "name": "Rust CLI",
+  "description": "Minimal Rust command-line project",
+  "stack": "cargo",
+  "verifyCommand": "cargo test",
+  "pros": [
+    "Single static binary, strong types",
+    "Fast and memory-safe"
+  ],
+  "cons": [
+    "Slower compile times",
+    "Smaller hiring pool than JS"
+  ]
+}

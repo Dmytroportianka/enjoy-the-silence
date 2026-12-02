@@ -2,6 +2,14 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { analyzeCi } from "../src/crew/ci";
 import {
+  answerIntake,
+  checkIntake,
+  confirmIntake,
+  listIntakes,
+  listTemplates,
+  projectsRootDefault,
+} from "../src/crew/create";
+import {
   answerPlanQuestions,
   commentOnPlan,
   dispatchTick,
@@ -717,6 +725,7 @@ const server = Bun.serve({
       );
       return Response.json({
         projects,
+        projectsRoot: projectsRootDefault(store),
       });
     }
     if (url.pathname === "/api/projects" && req.method === "POST") {
@@ -782,6 +791,203 @@ const server = Bun.serve({
         return Response.json(
           {
             error: err instanceof Error ? err.message : String(err),
+          },
+          {
+            status: 400,
+          },
+        );
+      }
+    }
+    if (url.pathname === "/api/projects/create/templates" && req.method === "GET") {
+      return Response.json({
+        templates: listTemplates(),
+        projectsRoot: projectsRootDefault(store),
+      });
+    }
+    if (url.pathname === "/api/projects/create/intakes" && req.method === "GET") {
+      return Response.json({
+        intakes: await listIntakes(store),
+      });
+    }
+    if (url.pathname === "/api/projects/create/check" && req.method === "POST") {
+      const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+      let parentPath = String(body.parentPath ?? "").trim();
+      if (parentPath.startsWith("file://")) {
+        const raw = parentPath.replace(/^file:\/\/(localhost)?/i, "");
+        try {
+          parentPath = decodeURIComponent(raw);
+        } catch {
+          parentPath = raw;
+        }
+      }
+      const lines = (v: unknown) =>
+        Array.isArray(v)
+          ? v.map(String).filter(Boolean)
+          : String(v ?? "")
+              .split("\n")
+              .map((s) => s.trim())
+              .filter(Boolean);
+      try {
+        const { intake, verdict } = await checkIntake(
+          store,
+          {
+            id: String(body.id ?? "").trim(),
+            idea: String(body.idea ?? "").trim(),
+            template: String(body.template ?? "").trim(),
+            parentPath: parentPath || projectsRootDefault(store),
+            name: String(body.name ?? "").trim() || undefined,
+            testMode: String(body.testMode ?? "checks"),
+            goals: lines(body.goals),
+            targetUsers: String(body.targetUsers ?? "").trim() || undefined,
+            domain: String(body.domain ?? "").trim() || undefined,
+            limitations: lines(body.limitations),
+          },
+          {
+            command: agentCommand,
+          },
+        );
+        return Response.json({
+          intakeId: intake.id,
+          verdict,
+          intake,
+          brief: intake.brief,
+          questions: intake.questions,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.startsWith("clarification-needed:")) {
+          return Response.json(
+            {
+              status: "clarification-needed",
+              reasons: [
+                msg.replace("clarification-needed: ", ""),
+              ],
+            },
+            {
+              status: 422,
+            },
+          );
+        }
+        return Response.json(
+          {
+            error: msg,
+          },
+          {
+            status: 400,
+          },
+        );
+      }
+    }
+    const createAnswer = url.pathname.match(/^\/api\/projects\/create\/([^/]+)\/answer$/);
+    if (createAnswer && req.method === "POST") {
+      const body = (await req.json().catch(() => ({}))) as {
+        answers?: string;
+      };
+      try {
+        const intake = await answerIntake(
+          store,
+          createAnswer[1] ?? "",
+          String(body.answers ?? ""),
+          {
+            command: agentCommand,
+          },
+        );
+        return Response.json({
+          intake,
+          brief: intake.brief,
+          recommendation: intake.recommendation,
+          rationale: intake.rationale,
+        });
+      } catch (err) {
+        return Response.json(
+          {
+            error: err instanceof Error ? err.message : String(err),
+          },
+          {
+            status: 400,
+          },
+        );
+      }
+    }
+    const createConfirm = url.pathname.match(/^\/api\/projects\/create\/([^/]+)\/confirm$/);
+    if (createConfirm && req.method === "POST") {
+      const body = (await req.json().catch(() => ({}))) as {
+        action?: string;
+        briefSheetApproved?: boolean;
+        template?: string;
+      };
+      const action = (
+        [
+          "accept",
+          "edit",
+          "override",
+          "abandon",
+        ].includes(String(body.action))
+          ? body.action
+          : "accept"
+      ) as "accept" | "edit" | "override" | "abandon";
+      try {
+        const { intake, created } = await confirmIntake(store, createConfirm[1] ?? "", action, {
+          command: agentCommand,
+          briefSheetApproved: Boolean(body.briefSheetApproved),
+          template: body.template ? String(body.template) : undefined,
+        });
+        if (!created)
+          return Response.json({
+            status: intake.status,
+            intake,
+          });
+        const project = await store.readProject(created.projectId);
+        return Response.json(
+          {
+            status: "created",
+            project,
+            warning: created.warning || undefined,
+            intake,
+          },
+          {
+            status: 201,
+          },
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const status = msg.includes("already registered") ? 409 : 400;
+        return Response.json(
+          {
+            error: msg,
+          },
+          {
+            status,
+          },
+        );
+      }
+    }
+    const installAction = url.pathname.match(/^\/api\/projects\/([^/]+)\/install$/);
+    if (installAction && req.method === "POST") {
+      const project = await store.readProject(installAction[1] ?? "");
+      if (!project)
+        return Response.json(
+          {
+            error: "project not found or offline",
+          },
+          {
+            status: 404,
+          },
+        );
+      try {
+        const { execSync } = await import("node:child_process");
+        execSync("bun install", {
+          cwd: project.repoPath,
+          encoding: "utf8",
+          timeout: 120_000,
+        });
+        return Response.json({
+          status: "installed",
+        });
+      } catch (err) {
+        return Response.json(
+          {
+            error: err instanceof Error ? err.message.split("\n")[0] : String(err),
           },
           {
             status: 400,

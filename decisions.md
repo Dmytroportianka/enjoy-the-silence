@@ -43,7 +43,7 @@
 ## Visual changes are approved from screenshots, outside git
 
 - A task that creates or changes pages gets a Visual Review stage after code review and final verify, before Land: the planner declares key moments (`## Visual moments` in the plan), the builder mirrors them as `visual.moments.json`, and the factory screenshots each moment on the base commit and on the feature worktree and pixel-diffs them.
-- Changed or new screenshots park the task for the owner: **Approve & land** pins the exact approved screenshot hashes (a re-capture must match), **Request changes** sends per-screenshot comments back to the builder. No visual change passes automatically.
+- Screenshots never block landing (auto-merge policy, owner decision 2026-11-30): once reviewers and final verify pass, a finished task commits and merges into main automatically; changed/new screenshots and capture failures are recorded on the task for after-the-fact inspection, not parked for approval. Tasks parked by the old gate can still be landed via **Approve & land**.
 - Screenshots are never committed: baseline, after and diff images live only under the factory data dir (`tasks/<id>/visual/`), outside every worktree and git history. Only the moment definitions live in the repo.
 
 ## Minor red-team points are deferred, not bounced
@@ -54,5 +54,5 @@
 ## Model runners are interchangeable subscriptions
 
 - A station's CLI runner is a routing choice, not a constant, organised as presets: complete provider/model/effort sets per station in Settings, in swap order, unlimited in number. Settings suggests presets from the installed agents, including cross-family presets where one model family writes the code and a different subscription checks it.
-- On a quota/usage-limit failure a provider is marked exhausted until its reset backoff and the whole factory swaps to the next preset; the station retries there with a fresh session and resume ids are stored per provider, never crossing runners. A preset may also declare critical failure/provider-error rates over recent station outcomes (quota excluded); reaching one skips that preset before spending another call. Only every-preset exhaustion or skipping parks the task as before.
+- On a quota/usage-limit failure a provider is marked exhausted until its reset backoff and the whole factory swaps to the next preset; the station retries there with a fresh session and resume ids are stored per provider, never crossing runners. The swap order wraps around, so a factory on the last preset falls back to earlier ones instead of probing a dead route forever. A hard provider error (dead model, CLI down — agent never delivered a verdict) also walks the remaining chain, one try per route; ordinary failure verdicts stay on their provider. A preset may also declare critical failure/provider-error rates over recent station outcomes (quota excluded); reaching one skips that preset before spending another call. Only every-preset exhaustion or skipping parks the task as before.
 - Caller model overrides that name muse models (tier escalation, judge) apply to muse routes only.

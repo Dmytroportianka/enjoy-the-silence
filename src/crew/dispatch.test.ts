@@ -57,8 +57,68 @@ import {
 } from "./dispatch";
 import { FactoryStore } from "./store";
 import { approvePlan, draftPlan, newTask } from "./task";
+import { encodePng } from "./visual";
+
+// Loopback must bypass any proxy from the environment: with http_proxy
+// set and NO_PROXY empty, Bun fetch routes 127.0.0.1 through the proxy
+// and every request hangs until the test timeout (the reported flake).
+for (const key of [
+  "NO_PROXY",
+  "no_proxy",
+]) {
+  const parts = (process.env[key] ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const host of [
+    "127.0.0.1",
+    "localhost",
+  ])
+    if (!parts.includes(host)) parts.push(host);
+  process.env[key] = parts.join(",");
+}
 
 const T0 = "2026-10-22T10:00:00.000Z";
+
+function landingLines(
+  prompts: {
+    text: string;
+  }[],
+) {
+  return prompts.filter(
+    (p) =>
+      p.text.startsWith("auto-commit:") ||
+      p.text.startsWith("auto-merge:") ||
+      p.text.startsWith("push retry:"),
+  );
+}
+
+function gitOk(git: (args: string, cwd?: string) => string, args: string) {
+  try {
+    git(args);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Record the working directory of every commit `landTaskWork` makes.
+ * In-place merges commit in the project checkout; isolated merges commit
+ * in a `factory-land-*` worktree, so the log distinguishes the two paths
+ * even when both leave the same end state. Returns the log path.
+ */
+function recordLandingPaths(repo: string, base: string): string {
+  const log = join(base, "landing-paths.log");
+  writeFileSync(
+    join(repo, ".git", "hooks", "commit-msg"),
+    `#!/bin/sh\necho "$PWD" >> "${log}"\nexit 0\n`,
+    {
+      mode: 0o755,
+    },
+  );
+  return log;
+}
 
 async function setup() {
   const base = mkdtempSync(join(tmpdir(), "dispatch-"));
@@ -315,6 +375,48 @@ describe("plan pipeline (planner + dual red-team -> artifact)", () => {
       ),
     ).toBe(true);
     releaseWorktree(holder);
+  });
+
+  test("owner answers are settled and queued, not re-asked, when the plan revision itself fails", async () => {
+    const { store, failStub } = await setup();
+    const task = draftPlan(
+      newTask(
+        {
+          id: "t1",
+          projectId: "p1",
+          title: "t1",
+          prompt: "add hello service",
+        },
+        T0,
+      ),
+      "plan",
+      T0,
+      [
+        "Should the hello service be public?",
+      ],
+    );
+    await store.writeTask(task);
+    const queued = await answerPlanQuestions("t1", "1. yes, public", {
+      store,
+      command: [
+        "bun",
+        failStub,
+      ],
+      now: () => T0,
+    });
+    expect(queued.planState).toBe("none");
+    expect(queued.planRequested).toBe(true);
+    expect(queued.planQuestions).toEqual([]);
+    expect(queued.settledQuestions).toEqual([
+      "Should the hello service be public?",
+    ]);
+    const stored = await store.readTask("t1");
+    expect(stored?.planQuestions).toEqual([]);
+    expect(
+      (await store.listPrompts("t1")).some(
+        (p) => p.kind === "user" && p.text.includes("yes, public"),
+      ),
+    ).toBe(true);
   });
 
   test("a stale lease from a missing task does not block the worktree pool", async () => {
@@ -4111,6 +4213,73 @@ describe("auto-commit on finish", () => {
   }, 60_000);
 });
 
+// Split from "auto-commit on finish": keeps each describe under the
+// 120-line function ceiling without adding a suppression.
+describe("auto-commit on finish: changed screenshots", () => {
+  test("a finished task with changed screenshots still auto-merges into main", async () => {
+    const { repo, store, stub } = await setup();
+    const git = (args: string, cwd = repo) =>
+      execSync(`git -c user.name=t -c user.email=t@t ${args}`, {
+        cwd,
+        encoding: "utf8",
+      });
+    git("branch -M main");
+    const task = approvePlan(
+      draftPlan(
+        newTask(
+          {
+            id: "t1",
+            projectId: "p1",
+            title: "t1",
+            prompt: "add hello service",
+          },
+          T0,
+        ),
+        "plan\n\n## Visual moments\n- home: /",
+        T0,
+      ),
+      T0,
+    );
+    await store.writeTask(task);
+    const solid = (r: number) => {
+      const data = Buffer.alloc(4 * 4 * 4);
+      for (let i = 0; i < 16; i++) {
+        data[i * 4] = r;
+        data[i * 4 + 3] = 255;
+      }
+      return encodePng({
+        width: 4,
+        height: 4,
+        data,
+      });
+    };
+    const done = await runTaskPipeline("t1", {
+      store,
+      command: [
+        "bun",
+        stub,
+      ],
+      now: () => T0,
+      visualCapture: async ({ outDir }) => {
+        mkdirSync(outDir, {
+          recursive: true,
+        });
+        writeFileSync(
+          join(outDir, "home.png"),
+          outDir.includes("baseline") ? solid(10) : solid(200),
+        );
+      },
+    });
+    expect(done.state).toBe("done");
+    expect(git("log --oneline -3 main")).toContain("merge task/t1");
+    const prompts = await store.listPrompts("t1");
+    expect(prompts.some((p) => p.text.includes("auto-merge policy"))).toBe(true);
+    expect(
+      prompts.some((p) => p.text.startsWith("auto-commit:") && p.text.includes("merged into main")),
+    ).toBe(true);
+  }, 60_000);
+});
+
 // biome-ignore lint/complexity/noExcessiveLinesPerFunction: baseline: pre-existing complexity, split when next edited (see REVIEW.md)
 describe("auto-commit push-pending and retry", () => {
   const landingLines = (
@@ -4262,7 +4431,7 @@ describe("auto-commit push-pending and retry", () => {
     expect(mainLines[0]?.text).not.toContain("and pushed");
   }, 180_000);
 
-  test("dirty main checkout: branch merges via an isolated worktree and git fast-forwards the dirty checkout, owner work exactly preserved", async () => {
+  test("landing trigger matrix row 3: on-main dirty main-exists — isolated path (central incident)", async () => {
     const { base, repo, store } = await setup();
     const git = (args: string, cwd = repo) =>
       execSync(`git -c user.name=t -c user.email=t@t ${args}`, {
@@ -4296,7 +4465,15 @@ describe("auto-commit push-pending and retry", () => {
     await Bun.write(join(repo, "a.txt"), "owner uncommitted edit\n");
     await Bun.write(join(repo, "owner-staged.txt"), "owner staged work\n");
     git("add owner-staged.txt");
+    const statusBefore = git("status --porcelain --untracked-files=no");
+    expect(statusBefore).toBe(" M a.txt\nA  owner-staged.txt\n");
+    expect(git("symbolic-ref HEAD").trim()).toBe("refs/heads/main");
+    expect(gitOk(git, "rev-parse --verify -q refs/heads/main")).toBe(true);
+    const landingPaths = recordLandingPaths(repo, base);
     expect(await landTaskWork(store, task, () => T0)).toBe("done");
+    // Isolated: the merge commit was created in a temporary factory-land
+    // worktree, then fast-forwarded into the dirty checkout.
+    expect(await Bun.file(landingPaths).text()).toContain("factory-land-");
     const fresh = await store.readTask("tdirty");
     expect(fresh?.branchPushPending).toBeNull();
     expect(fresh?.mainPushPending).toBeNull();
@@ -4309,7 +4486,7 @@ describe("auto-commit push-pending and retry", () => {
     expect(await Bun.file(join(repo, "dirtyfeat.txt")).text()).toBe("work\n");
     expect(await Bun.file(join(repo, "a.txt")).text()).toBe("owner uncommitted edit\n");
     expect(git("symbolic-ref HEAD").trim()).toBe("refs/heads/main");
-    expect(git("status --porcelain --untracked-files=no")).toBe(" M a.txt\nA  owner-staged.txt\n");
+    expect(git("status --porcelain --untracked-files=no")).toBe(statusBefore);
     expect(git("worktree list --porcelain")).not.toContain("factory-land-");
     const lines = landingLines(await store.listPrompts("tdirty"));
     expect(lines).toHaveLength(1);
@@ -4317,7 +4494,7 @@ describe("auto-commit push-pending and retry", () => {
     expect(lines[0]?.text).toContain("and pushed");
   }, 180_000);
 
-  test("dirty main checkout whose work the merge would overwrite: parks, main and owner work exactly preserved", async () => {
+  test("landing trigger matrix row 4: on-main dirty-overwrite main-exists — isolated path parks", async () => {
     const { base, repo, store } = await setup();
     const git = (args: string, cwd = repo) =>
       execSync(`git -c user.name=t -c user.email=t@t ${args}`, {
@@ -4348,11 +4525,19 @@ describe("auto-commit push-pending and retry", () => {
     // The owner's uncommitted edit is to the very file the task changed:
     // git must refuse the fast-forward rather than overwrite it.
     await Bun.write(join(repo, "a.txt"), "owner uncommitted edit\n");
+    const statusBefore = git("status --porcelain --untracked-files=no");
+    expect(statusBefore).toBe(" M a.txt\n");
+    expect(git("symbolic-ref HEAD").trim()).toBe("refs/heads/main");
+    expect(gitOk(git, "rev-parse --verify -q refs/heads/main")).toBe(true);
+    const landingPaths = recordLandingPaths(repo, base);
     expect(await landTaskWork(store, task, () => T0)).toBe("parked");
+    // Isolated: the overwrite was detected during the temporary
+    // factory-land merge, so the owner checkout was never touched.
+    expect(await Bun.file(landingPaths).text()).toContain("factory-land-");
     expect(git("rev-parse main").trim()).toBe(baseCommit);
     expect(git("show main:a.txt")).toBe("one\n");
     expect(await Bun.file(join(repo, "a.txt")).text()).toBe("owner uncommitted edit\n");
-    expect(git("status --porcelain --untracked-files=no")).toBe(" M a.txt\n");
+    expect(git("status --porcelain --untracked-files=no")).toBe(statusBefore);
     expect(git("worktree list --porcelain")).not.toContain("factory-land-");
     const lines = landingLines(await store.listPrompts("tdirtyover"));
     expect(lines).toHaveLength(1);
@@ -4360,7 +4545,7 @@ describe("auto-commit push-pending and retry", () => {
     expect(lines[0]?.text).toContain("would overwrite uncommitted work");
   }, 180_000);
 
-  test("off-main checkout: pushed branch merges via an isolated worktree, owner status exactly preserved", async () => {
+  test("landing trigger matrix row 6: off-main dirty main-exists — isolated path", async () => {
     const { base, repo, store } = await setup();
     const git = (args: string, cwd = repo) =>
       execSync(`git -c user.name=t -c user.email=t@t ${args}`, {
@@ -4391,7 +4576,15 @@ describe("auto-commit push-pending and retry", () => {
     await Bun.write(join(task.worktree, "offmainfeat.txt"), "work\n");
     // Uncommitted work on a different branch: moving main cannot strand it.
     await Bun.write(join(repo, "a.txt"), "owner uncommitted edit\n");
+    const statusBefore = git("status --porcelain --untracked-files=no");
+    expect(statusBefore).toBe(" M a.txt\n");
+    expect(git("symbolic-ref HEAD").trim()).toBe("refs/heads/owner-scratch");
+    expect(gitOk(git, "rev-parse --verify -q refs/heads/main")).toBe(true);
+    const landingPaths = recordLandingPaths(repo, base);
     expect(await landTaskWork(store, task, () => T0)).toBe("done");
+    // Isolated: the merge commit was created in a temporary factory-land
+    // worktree, then the main ref was moved without touching the checkout.
+    expect(await Bun.file(landingPaths).text()).toContain("factory-land-");
     const fresh = await store.readTask("toffmain");
     expect(fresh?.branchPushPending).toBeNull();
     expect(fresh?.mainPushPending).toBeNull();
@@ -4401,7 +4594,7 @@ describe("auto-commit push-pending and retry", () => {
     // Owner is still on the scratch branch with exactly their own edit.
     expect(git("symbolic-ref HEAD").trim()).toBe("refs/heads/owner-scratch");
     expect(await Bun.file(join(repo, "a.txt")).text()).toBe("owner uncommitted edit\n");
-    expect(git("status --porcelain --untracked-files=no")).toBe(" M a.txt\n");
+    expect(git("status --porcelain --untracked-files=no")).toBe(statusBefore);
     expect(git("worktree list --porcelain")).not.toContain("factory-land-");
     const lines = landingLines(await store.listPrompts("toffmain"));
     expect(lines).toHaveLength(1);
@@ -4516,7 +4709,7 @@ describe("auto-commit push-pending and retry", () => {
     expect(lines[0]?.text).toContain("merge conflict");
   }, 180_000);
 
-  test("main checked out in a second worktree: git fast-forwards that worktree, both checkouts exactly preserved", async () => {
+  test("landing trigger matrix row 7: off-main dirty, main in second worktree main-exists — isolated path fast-forwards second worktree", async () => {
     const { base, repo, store } = await setup();
     const git = (args: string, cwd = repo) =>
       execSync(`git -c user.name=t -c user.email=t@t ${args}`, {
@@ -4548,12 +4741,20 @@ describe("auto-commit push-pending and retry", () => {
     const task = await prepareWorktree(store, task0);
     await Bun.write(join(task.worktree, "mainwtfeat.txt"), "work\n");
     await Bun.write(join(repo, "a.txt"), "owner uncommitted edit\n");
+    const statusBefore = git("status --porcelain --untracked-files=no");
+    expect(statusBefore).toBe(" M a.txt\n");
+    expect(git("symbolic-ref HEAD").trim()).toBe("refs/heads/owner-scratch");
+    expect(gitOk(git, "rev-parse --verify -q refs/heads/main")).toBe(true);
+    const landingPaths = recordLandingPaths(repo, base);
     expect(await landTaskWork(store, task, () => T0)).toBe("done");
+    // Isolated: the merge commit was created in a temporary factory-land
+    // worktree, then used to fast-forward the second main worktree.
+    expect(await Bun.file(landingPaths).text()).toContain("factory-land-");
     expect(git("rev-parse main").trim()).not.toBe(baseCommit);
     expect(git("log --oneline -3 main")).toContain("merge task/tmainwt");
     expect(git("ls-tree --name-only main")).toContain("mainwtfeat.txt");
     expect(git(`ls-remote origin main`)).toContain(git("rev-parse main").trim());
-    expect(git("status --porcelain --untracked-files=no")).toBe(" M a.txt\n");
+    expect(git("status --porcelain --untracked-files=no")).toBe(statusBefore);
     // The main worktree was fast-forwarded by git: clean, landed file present.
     expect(git("status --porcelain --untracked-files=no", mainWt)).toBe("");
     expect(await Bun.file(join(mainWt, "mainwtfeat.txt")).text()).toBe("work\n");
@@ -5340,6 +5541,31 @@ const resolverStubFor = async (base: string, oneSided: boolean) => {
   );
   return stub;
 };
+const resolverDecisionsStubFor = async (base: string, name: string) => {
+  const stub = join(base, name);
+  await Bun.write(
+    stub,
+    [
+      `import { execSync } from "node:child_process";`,
+      `import { appendFileSync, writeFileSync } from "node:fs";`,
+      `import { join } from "node:path";`,
+      `const prompt = process.argv[process.argv.length - 1] ?? "";`,
+      `const cwd = process.cwd();`,
+      `let text = "built";`,
+      `if (prompt.includes("Resolve the git merge conflict")) {`,
+      `  const g = (a: string) => execSync("git -c user.name=t -c user.email=t@t " + a, { cwd, encoding: "utf8" });`,
+      `  const files = g("diff --name-only --diff-filter=U").split("\\n").filter(Boolean);`,
+      `  for (const f of files) { let ours = ""; let theirs = ""; try { ours = g('show ":2:' + f + '"'); } catch { /* deleted side */ } try { theirs = g('show ":3:' + f + '"'); } catch { /* deleted side */ } writeFileSync(join(cwd, f), ours + theirs); g('add -- "' + f + '"'); }`,
+      `  appendFileSync(join(cwd, "decisions.md"), "- agent rule\\n");`,
+      `  g('add -- decisions.md');`,
+      `  execSync("git -c user.name=t -c user.email=t@t -c core.editor=true commit -q --no-edit", { cwd });`,
+      `  text = "RESOLVED";`,
+      `}`,
+      `console.log(JSON.stringify({ stream: { kind: "session", id: "sess-1" }, payload_type: "run.terminal.completed", payload: { text } }));`,
+    ].join("\n"),
+  );
+  return stub;
+};
 
 describe("finalize: clean worktree on finish", () => {
   test("merged pool-slot task: branch deleted, slot clean, detached, unleased on main", async () => {
@@ -5633,6 +5859,140 @@ describe("finalize: decisions gate over agent resolution", () => {
     expect(cards.map((c) => c.id)).not.toContain("merge-resolver");
     const prompts = await store.listPrompts("tdeciso");
     expect(prompts.some((p) => p.text.includes("decisions change in decisions.md"))).toBe(true);
+  }, 180_000);
+});
+
+const setupAgentDecisionsCase = async (
+  id: string,
+  opts?: {
+    dirtyOwner?: boolean;
+  },
+) => {
+  const { base, repo, store } = await setup();
+  const git = gitInRepo(repo);
+  git("branch -M main");
+  await Bun.write(join(repo, "decisions.md"), "# Decisions\n- rule one\n");
+  if (opts?.dirtyOwner) await Bun.write(join(repo, "other.txt"), "other\n");
+  git("add decisions.md" + (opts?.dirtyOwner ? " other.txt" : ""));
+  git("commit -qm decisions-base");
+  const baseCommit = git("rev-parse HEAD").trim();
+  const task = await prepareWorktree(store, mkLandingTask(id, baseCommit), {
+    maxParallelTasks: 1,
+  });
+  // Neither side touches decisions.md: the conflict is on a.txt only, so
+  // the pre-merge and pre-spawn gates stay silent and the resolver runs.
+  await Bun.write(join(task.worktree, "a.txt"), "task version\n");
+  await Bun.write(join(repo, "a.txt"), "main version\n");
+  git("add a.txt");
+  git("commit -qm main-version");
+  // A dirty owner checkout forces the isolated merge path.
+  if (opts?.dirtyOwner) await Bun.write(join(repo, "other.txt"), "owner dirty work\n");
+  const mainBefore = git("rev-parse main").trim();
+  const stub = await resolverDecisionsStubFor(base, `resolver-decisions-${id}.ts`);
+  return {
+    repo,
+    store,
+    git,
+    task,
+    mainBefore,
+    stub,
+  };
+};
+
+describe("finalize: decisions gate over post-resolution agent merges", () => {
+  test("agent-resolved merge that touches decisions parks before landing (in place)", async () => {
+    const { repo, store, git, task, mainBefore, stub } = await setupAgentDecisionsCase("tdecres");
+    const outcome = await landTaskWork(store, task, () => T0, {
+      agent: {
+        store,
+        command: [
+          "bun",
+          stub,
+        ],
+      },
+    });
+    expect(outcome).toBe("parked");
+    // The post-resolution gate parked: the resolver ran, but nothing landed.
+    const cards = await store.listCards("tdecres");
+    expect(cards.map((c) => c.id)).toContain("merge-resolver");
+    expect(git("rev-parse main").trim()).toBe(mainBefore);
+    expect(git("show main:decisions.md")).toContain("- rule one");
+    expect(git("show main:decisions.md")).not.toContain("- agent rule");
+    expect(git("show main:a.txt")).toContain("main version");
+    expect(git("show main:a.txt")).not.toContain("task version");
+    // finalizeTaskWork never ran: the branch survives and main is restored.
+    expect(git("rev-parse --verify refs/heads/task/tdecres").trim().length).toBeGreaterThan(0);
+    expect(existsSync(join(repo, ".git/MERGE_HEAD"))).toBe(false);
+    expect(git("status --porcelain --untracked-files=no")).toBe("");
+    const prompts = await store.listPrompts("tdecres");
+    expect(
+      prompts.some((p) =>
+        p.text.includes("auto-commit: parked — decisions change in decisions.md; owner to decide"),
+      ),
+    ).toBe(true);
+  }, 180_000);
+
+  test("agent-resolved merge that touches decisions parks before landing (isolated)", async () => {
+    const { repo, store, git, task, mainBefore, stub } = await setupAgentDecisionsCase(
+      "tdecresiso",
+      {
+        dirtyOwner: true,
+      },
+    );
+    const outcome = await landTaskWork(store, task, () => T0, {
+      agent: {
+        store,
+        command: [
+          "bun",
+          stub,
+        ],
+      },
+    });
+    expect(outcome).toBe("parked");
+    const cards = await store.listCards("tdecresiso");
+    expect(cards.map((c) => c.id)).toContain("merge-resolver");
+    expect(git("rev-parse main").trim()).toBe(mainBefore);
+    expect(git("show main:decisions.md")).toContain("- rule one");
+    expect(git("show main:decisions.md")).not.toContain("- agent rule");
+    expect(git("show main:a.txt")).toContain("main version");
+    expect(git("show main:a.txt")).not.toContain("task version");
+    expect(git("rev-parse --verify refs/heads/task/tdecresiso").trim().length).toBeGreaterThan(0);
+    expect(existsSync(join(repo, ".git/MERGE_HEAD"))).toBe(false);
+    // The owner's dirty checkout is byte-preserved and no scratch worktree remains.
+    expect(await Bun.file(join(repo, "other.txt")).text()).toBe("owner dirty work\n");
+    expect(git("worktree list --porcelain")).not.toContain("factory-land-");
+    const prompts = await store.listPrompts("tdecresiso");
+    expect(
+      prompts.some((p) =>
+        p.text.includes("auto-commit: parked — decisions change in decisions.md; owner to decide"),
+      ),
+    ).toBe(true);
+  }, 180_000);
+
+  test("acknowledged decisions let the same agent-resolved merge land", async () => {
+    const { store, git, task, stub } = await setupAgentDecisionsCase("tdecack");
+    // The owner acknowledged main at its pre-merge HEAD, so the same
+    // agent-resolved, decisions-touching merge is expected to land.
+    const preMergeHead = git("rev-parse main").trim();
+    const acked = {
+      ...task,
+      decisionsAckHead: preMergeHead,
+    };
+    await store.writeTask(acked);
+    const outcome = await landTaskWork(store, acked, () => T0, {
+      agent: {
+        store,
+        command: [
+          "bun",
+          stub,
+        ],
+      },
+    });
+    expect(outcome).toBe("done");
+    expect(git("show main:a.txt")).toContain("main version");
+    expect(git("show main:a.txt")).toContain("task version");
+    expect(git("show main:decisions.md")).toContain("- agent rule");
+    expect(() => git("rev-parse --verify -q refs/heads/task/tdecack")).toThrow();
   }, 180_000);
 });
 
@@ -6274,4 +6634,222 @@ describe("needs-input escalation webhook", () => {
     expect(payload.taskId).toBe("t1");
     expect(payload.reason).toContain("DECISIONS.md");
   }, 120_000);
+});
+
+describe("landing trigger matrix", () => {
+  // Row 10 is not a reachable cell: being checked out on `main` implies
+  // refs/heads/main exists, so (on-main, main-missing) is impossible and
+  // no fixture is fabricated for it.
+
+  test("landing trigger matrix row 1: on-main clean main-exists — in-place path", async () => {
+    const { base, repo, store } = await setup();
+    const git = (args: string, cwd = repo) =>
+      execSync(`git -c user.name=t -c user.email=t@t ${args}`, {
+        cwd,
+        encoding: "utf8",
+      });
+    const bare = join(base, "origin.git");
+    git(`init --bare -q ${bare}`);
+    git(`remote add origin ${bare}`);
+    git("branch -M main");
+    git(`push -q origin main`);
+    const baseCommit = git("rev-parse HEAD").trim();
+    const task0 = mkLandingTask("matrix-row1", baseCommit);
+    const task = await prepareWorktree(store, task0);
+    await Bun.write(join(task.worktree, "matrix-row1.txt"), "work\n");
+    expect(git("symbolic-ref HEAD").trim()).toBe("refs/heads/main");
+    expect(git("status --porcelain --untracked-files=no").trim()).toBe("");
+    expect(gitOk(git, "rev-parse --verify -q refs/heads/main")).toBe(true);
+    const landingPaths = recordLandingPaths(repo, base);
+    const statusBefore = git("status --porcelain");
+    const outcome = await landTaskWork(store, task, () => T0);
+    expect(outcome).toBe("done");
+    // In-place: the merge commit was created in the project checkout, not
+    // in a temporary factory-land worktree.
+    expect(await Bun.file(landingPaths).text()).not.toContain("factory-land-");
+    const fresh = await store.readTask("matrix-row1");
+    expect(fresh?.branchPushPending).toBeNull();
+    expect(fresh?.mainPushPending).toBeNull();
+    expect(git("rev-parse main").trim()).not.toBe(baseCommit);
+    expect(git("log --oneline -3 main")).toContain("merge task/matrix-row1");
+    expect(git("ls-tree --name-only main")).toContain("matrix-row1.txt");
+    expect(git("ls-remote origin main")).toContain(git("rev-parse main").trim());
+    expect(git("rev-parse HEAD").trim()).toBe(git("rev-parse main").trim());
+    expect(git("status --porcelain")).toBe(statusBefore);
+    expect(await Bun.file(join(repo, "matrix-row1.txt")).text()).toBe("work\n");
+    expect(git("worktree list --porcelain")).not.toContain("factory-land-");
+    const lines = landingLines(await store.listPrompts("matrix-row1"));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]?.text).toContain("merged into main");
+    expect(lines[0]?.text).toContain("and pushed");
+  }, 180_000);
+});
+
+describe("landing trigger matrix", () => {
+  test("landing trigger matrix row 2: on-main untracked-only main-exists — in-place path", async () => {
+    const { base, repo, store } = await setup();
+    const git = (args: string, cwd = repo) =>
+      execSync(`git -c user.name=t -c user.email=t@t ${args}`, {
+        cwd,
+        encoding: "utf8",
+      });
+    const bare = join(base, "origin.git");
+    git(`init --bare -q ${bare}`);
+    git(`remote add origin ${bare}`);
+    git("branch -M main");
+    git(`push -q origin main`);
+    const baseCommit = git("rev-parse HEAD").trim();
+    const task0 = mkLandingTask("matrix-row2", baseCommit);
+    const task = await prepareWorktree(store, task0);
+    await Bun.write(join(task.worktree, "matrix-row2.txt"), "work\n");
+    await Bun.write(join(repo, "matrix-row2-untracked.txt"), "untracked\n");
+    expect(git("symbolic-ref HEAD").trim()).toBe("refs/heads/main");
+    expect(git("status --porcelain --untracked-files=no").trim()).toBe("");
+    expect(git("status --porcelain")).toContain("?? matrix-row2-untracked.txt");
+    expect(gitOk(git, "rev-parse --verify -q refs/heads/main")).toBe(true);
+    const landingPaths = recordLandingPaths(repo, base);
+    const statusBefore = git("status --porcelain --untracked-files=no");
+    const outcome = await landTaskWork(store, task, () => T0);
+    expect(outcome).toBe("done");
+    // Untracked files do not make the checkout dirty, so this still lands
+    // in place: no temporary factory-land worktree is created.
+    expect(await Bun.file(landingPaths).text()).not.toContain("factory-land-");
+    const fresh = await store.readTask("matrix-row2");
+    expect(fresh?.branchPushPending).toBeNull();
+    expect(fresh?.mainPushPending).toBeNull();
+    expect(git("rev-parse main").trim()).not.toBe(baseCommit);
+    expect(git("log --oneline -3 main")).toContain("merge task/matrix-row2");
+    expect(git("ls-tree --name-only main")).toContain("matrix-row2.txt");
+    expect(git("ls-remote origin main")).toContain(git("rev-parse main").trim());
+    expect(git("rev-parse HEAD").trim()).toBe(git("rev-parse main").trim());
+    expect(git("status --porcelain --untracked-files=no")).toBe(statusBefore);
+    expect(git("status --porcelain")).toContain("?? matrix-row2-untracked.txt");
+    expect(await Bun.file(join(repo, "matrix-row2-untracked.txt")).text()).toBe("untracked\n");
+    expect(git("worktree list --porcelain")).not.toContain("factory-land-");
+    const lines = landingLines(await store.listPrompts("matrix-row2"));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]?.text).toContain("merged into main");
+    expect(lines[0]?.text).toContain("and pushed");
+  }, 180_000);
+});
+
+describe("landing trigger matrix", () => {
+  test("landing trigger matrix row 5: off-main clean main-exists — isolated path via ref move", async () => {
+    const { base, repo, store } = await setup();
+    const git = (args: string, cwd = repo) =>
+      execSync(`git -c user.name=t -c user.email=t@t ${args}`, {
+        cwd,
+        encoding: "utf8",
+      });
+    const bare = join(base, "origin.git");
+    git(`init --bare -q ${bare}`);
+    git(`remote add origin ${bare}`);
+    git("branch -M main");
+    git(`push -q origin main`);
+    git("checkout -q -b owner-scratch");
+    const baseCommit = git("rev-parse main").trim();
+    const task0 = mkLandingTask("matrix-row5", baseCommit);
+    const task = await prepareWorktree(store, task0);
+    await Bun.write(join(task.worktree, "matrix-row5.txt"), "work\n");
+    expect(git("symbolic-ref HEAD").trim()).toBe("refs/heads/owner-scratch");
+    expect(git("status --porcelain --untracked-files=no").trim()).toBe("");
+    expect(gitOk(git, "rev-parse --verify -q refs/heads/main")).toBe(true);
+    const statusBefore = git("status --porcelain");
+    const outcome = await landTaskWork(store, task, () => T0);
+    expect(outcome).toBe("done");
+    const fresh = await store.readTask("matrix-row5");
+    expect(fresh?.branchPushPending).toBeNull();
+    expect(fresh?.mainPushPending).toBeNull();
+    expect(git("rev-parse main").trim()).not.toBe(baseCommit);
+    expect(git("log --oneline -3 main")).toContain("merge task/matrix-row5");
+    expect(git("ls-tree --name-only main")).toContain("matrix-row5.txt");
+    expect(git("ls-remote origin main")).toContain(git("rev-parse main").trim());
+    expect(git("symbolic-ref HEAD").trim()).toBe("refs/heads/owner-scratch");
+    expect(git("status --porcelain")).toBe(statusBefore);
+    expect(existsSync(join(repo, "matrix-row5.txt"))).toBe(false);
+    expect(git("worktree list --porcelain")).not.toContain("factory-land-");
+    const lines = landingLines(await store.listPrompts("matrix-row5"));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]?.text).toContain("merged into main");
+    expect(lines[0]?.text).toContain("and pushed");
+  }, 180_000);
+});
+
+describe("landing trigger matrix", () => {
+  test("landing trigger matrix row 8: off-main clean main-missing — preserved skipped (local-only)", async () => {
+    const { repo, store } = await setup();
+    const git = (args: string, cwd = repo) =>
+      execSync(`git -c user.name=t -c user.email=t@t ${args}`, {
+        cwd,
+        encoding: "utf8",
+      });
+    git("branch -M main");
+    const mainCommit = git("rev-parse main").trim();
+    git("checkout -q -b owner-scratch");
+    git("branch -D main");
+    const baseCommit = mainCommit;
+    const task0 = mkLandingTask("matrix-row8", baseCommit);
+    const task = await prepareWorktree(store, task0);
+    await Bun.write(join(task.worktree, "matrix-row8.txt"), "work\n");
+    expect(git("symbolic-ref HEAD").trim()).toBe("refs/heads/owner-scratch");
+    expect(git("status --porcelain --untracked-files=no").trim()).toBe("");
+    expect(gitOk(git, "rev-parse --verify -q refs/heads/main")).toBe(false);
+    const statusBefore = git("status --porcelain");
+    const outcome = await landTaskWork(store, task, () => T0);
+    expect(outcome).toBe("done");
+    const fresh = await store.readTask("matrix-row8");
+    expect(fresh?.branchPushPending).toBeNull();
+    expect(fresh?.mainPushPending).toBeNull();
+    expect(gitOk(git, "rev-parse --verify -q refs/heads/main")).toBe(false);
+    expect(git("symbolic-ref HEAD").trim()).toBe("refs/heads/owner-scratch");
+    expect(git("status --porcelain")).toBe(statusBefore);
+    expect(git("worktree list --porcelain")).not.toContain("factory-land-");
+    const lines = landingLines(await store.listPrompts("matrix-row8"));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]?.text).toContain("committed-locally");
+    expect(lines[0]?.text).toContain("merge skipped");
+    expect(lines[0]?.text).not.toContain("merged into main");
+    expect(lines[0]?.text).not.toContain("MERGE STALLED");
+  }, 180_000);
+});
+
+describe("landing trigger matrix", () => {
+  test("landing trigger matrix row 9: off-main dirty main-missing — preserved skipped (local-only)", async () => {
+    const { repo, store } = await setup();
+    const git = (args: string, cwd = repo) =>
+      execSync(`git -c user.name=t -c user.email=t@t ${args}`, {
+        cwd,
+        encoding: "utf8",
+      });
+    git("branch -M main");
+    const mainCommit = git("rev-parse main").trim();
+    git("checkout -q -b owner-scratch");
+    git("branch -D main");
+    await Bun.write(join(repo, "a.txt"), "owner uncommitted edit\n");
+    const baseCommit = mainCommit;
+    const task0 = mkLandingTask("matrix-row9", baseCommit);
+    const task = await prepareWorktree(store, task0);
+    await Bun.write(join(task.worktree, "matrix-row9.txt"), "work\n");
+    expect(git("symbolic-ref HEAD").trim()).toBe("refs/heads/owner-scratch");
+    expect(git("status --porcelain --untracked-files=no")).toBe(" M a.txt\n");
+    expect(gitOk(git, "rev-parse --verify -q refs/heads/main")).toBe(false);
+    const statusBefore = git("status --porcelain --untracked-files=no");
+    expect(statusBefore).toBe(" M a.txt\n");
+    const outcome = await landTaskWork(store, task, () => T0);
+    expect(outcome).toBe("done");
+    const fresh = await store.readTask("matrix-row9");
+    expect(fresh?.branchPushPending).toBeNull();
+    expect(fresh?.mainPushPending).toBeNull();
+    expect(gitOk(git, "rev-parse --verify -q refs/heads/main")).toBe(false);
+    expect(await Bun.file(join(repo, "a.txt")).text()).toBe("owner uncommitted edit\n");
+    expect(git("status --porcelain --untracked-files=no")).toBe(statusBefore);
+    expect(git("symbolic-ref HEAD").trim()).toBe("refs/heads/owner-scratch");
+    expect(git("worktree list --porcelain")).not.toContain("factory-land-");
+    const lines = landingLines(await store.listPrompts("matrix-row9"));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]?.text).toContain("committed-locally");
+    expect(lines[0]?.text).toContain("merge skipped");
+    expect(lines[0]?.text).not.toContain("merged into main");
+    expect(lines[0]?.text).not.toContain("MERGE STALLED");
+  }, 180_000);
 });

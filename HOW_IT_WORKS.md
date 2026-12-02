@@ -72,6 +72,22 @@ session** from the builder. The builder's chain-of-thought never reaches the
 reviewer. Sessions are disposable; context lives in files (task record, plan,
 decisions, souls, job cards, deliveries), so any fresh agent resumes from disk.
 
+## Creating a project (before any task exists)
+
+**Create project** (dashboard `/create`, or `bun run crew create`) is the
+step before the pipeline below: it manufactures the repo the pipeline needs.
+The owner describes the app and picks a template from `templates/`; a
+sense-check gate then interrogates the brief before anything is written —
+purpose, saturation, why the selected stack (its pros/cons come from the
+template manifest), scope, and success. Goals, who will use it, domain, and
+limitations are either owner-written in the initial input or drafted from the
+answers and explicitly approved; the gate can recommend editing or abandoning
+but never vetoes, and "create anyway" is a recorded override. Only a settled
+brief is scaffolded (deterministic template files, `git init` + initial
+commit), registered through the same `registerProject` path as an adopted
+folder, and scouted. A created project is a registered project: every station
+below works on it unchanged.
+
 ## The station pipeline (per task)
 
 1. **Triage** — estimates size/risk, picks the lane: fast (no red-teams, auto-approve plan), standard (plan + both red-teams + dual review), careful (extra scrutiny). Lane can be overridden by the owner.
@@ -156,6 +172,11 @@ behaviour mirrored from real runs in `factory-data`):
   cross-family preset (Gemini builds, Muse checks) and making it active.
 - `quota-failover.webm` — the active preset's agy quota is exhausted
   mid-feature; the factory swaps to the muse preset and finishes it.
+- `create-feature-real-logs.webm` — a 92-second replay of a run that actually
+  happened (`task-1793630975677`, "Add rollback button to done task/feature"):
+  the plan, dual red-team arguments, build, both reviews, diff and retro are
+  the run's recorded words, with every agent call mocked. Re-record with
+  `bun run record-real-logs` (`--no-video` for a browser-less check).
 
 Re-record with `bun run record-providers` (`--scene create|models|failover`
 for one clip, `--no-video` for the CI twin test).

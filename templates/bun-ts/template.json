@@ -1,0 +1,15 @@
+{
+  "id": "bun-ts",
+  "name": "Bun + TypeScript",
+  "description": "Minimal Bun TypeScript project",
+  "stack": "bun",
+  "verifyCommand": "bun run verify",
+  "pros": [
+    "Fast Bun runtime and test runner in one tool",
+    "TypeScript with minimal config"
+  ],
+  "cons": [
+    "Smaller ecosystem than Node",
+    "Bun required on the machine"
+  ]
+}

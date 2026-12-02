@@ -2219,12 +2219,15 @@ function ProjectDetail({
         <button
           type="button"
           className={btnCls}
-          onClick={() =>
-            setCtx((c) => ({
-              ...c,
+          onClick={async () => {
+            const next = {
+              ...ctx,
               [key]: text,
-            }))
-          }
+            };
+            setCtx(next);
+            await api(`/api/projects/${encodeURIComponent(p.id)}/context`, post(next));
+            refresh();
+          }}
         >
           Use suggestion
         </button>
@@ -4078,6 +4081,486 @@ function TaskDetail({
   );
 }
 
+interface CreateTemplate {
+  id: string;
+  name: string;
+  description: string;
+  stack: string;
+  verifyCommand: string;
+  pros: string[];
+  cons: string[];
+}
+interface BriefSheetView {
+  goals: string[];
+  goalsSource: string;
+  targetUsers: string;
+  targetUsersSource: string;
+  domain: string;
+  domainSource: string;
+  limitations: string[];
+  limitationsSource: string;
+  approved: boolean;
+}
+interface BriefView {
+  idea: string;
+  purpose: string;
+  scopeIn: string;
+  scopeOut: string;
+  sheet: BriefSheetView;
+}
+
+// Create flow: intake (idea, goals, users, domain, limitations, template),
+// sense-check questions with the selected option's pros/cons, brief-sheet
+// approval, then creation and the same scout path Register uses.
+// biome-ignore lint/complexity/noExcessiveLinesPerFunction: create intake is one cohesive form, split when next edited
+function CreateView({ refresh, onDone }: { refresh: () => void; onDone: (id: string) => void }) {
+  const [templates, setTemplates] = useState<CreateTemplate[]>([]);
+  const [form, setForm] = useState({
+    idea: "",
+    goals: "",
+    targetUsers: "",
+    domain: "",
+    limitations: "",
+    id: "",
+    name: "",
+    template: "bun-ts",
+    parentPath: "",
+    testMode: "checks",
+  });
+  const [phase, setPhase] = useState<"intake" | "questions" | "brief" | "created">("intake");
+  const [intakeId, setIntakeId] = useState("");
+  const [questions, setQuestions] = useState<
+    {
+      area: string;
+      question: string;
+      pros: string[];
+      cons: string[];
+    }[]
+  >([]);
+  const [answers, setAnswers] = useState("");
+  const [brief, setBrief] = useState<BriefView | null>(null);
+  const [recommendation, setRecommendation] = useState("");
+  const [approved, setApproved] = useState(false);
+  const [createdId, setCreatedId] = useState("");
+  const [warning, setWarning] = useState("");
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    void (async () => {
+      const { d } = await api("/api/projects/create/templates");
+      setTemplates((d.templates as CreateTemplate[]) ?? []);
+      if (d.projectsRoot) {
+        setForm((f) => ({
+          ...f,
+          parentPath: String(d.projectsRoot),
+        }));
+      }
+    })();
+  }, []);
+
+  const doConfirm = async (action: string, sheetApproved: boolean) => {
+    setBusy(true);
+    const { r, d } = await api(
+      `/api/projects/create/${encodeURIComponent(intakeId)}/confirm`,
+      post({
+        action,
+        briefSheetApproved: sheetApproved,
+      }),
+    );
+    setBusy(false);
+    if (!r.ok) {
+      setMsg(`Create failed: ${(d.error as string) || r.status}`);
+      return;
+    }
+    if (action === "abandon") {
+      setMsg("Abandoned — no folder was created.");
+      setPhase("intake");
+      return;
+    }
+    const pid = String((d.project as Project | undefined)?.id ?? form.id);
+    setCreatedId(pid);
+    setWarning(String(d.warning ?? ""));
+    setPhase("created");
+    refresh();
+    await api(`/api/projects/${encodeURIComponent(pid)}/scout`, {
+      method: "POST",
+    });
+    refresh();
+  };
+
+  const doAnswer = async (thenOverride: boolean) => {
+    setBusy(true);
+    const { r, d } = await api(
+      `/api/projects/create/${encodeURIComponent(intakeId)}/answer`,
+      post({
+        answers,
+      }),
+    );
+    setBusy(false);
+    if (!r.ok) {
+      setMsg(`Answer failed: ${(d.error as string) || r.status}`);
+      return;
+    }
+    setBrief(d.brief as BriefView);
+    setRecommendation(
+      `${String(d.recommendation ?? "")}${d.rationale ? ` — ${String(d.rationale)}` : ""}`,
+    );
+    if (thenOverride) {
+      await doConfirm("override", true);
+      return;
+    }
+    setPhase("brief");
+  };
+
+  return (
+    <div>
+      <h2>Create a new project</h2>
+      <p className="text-muted">
+        Describe the app first. A sense-check asks why this app, who will use it, and why this stack
+        — showing the pros and cons of your selected option — before any folder is created. Goals,
+        users, domain, and limitations are either yours from this form or drafted from your answers
+        and approved by you.
+      </p>
+      {phase === "intake" && (
+        <Surface surface="elevated" className="border p-6">
+          <form
+            className="flex flex-col gap-4"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setBusy(true);
+              const { r, d } = await api("/api/projects/create/check", post(form));
+              setBusy(false);
+              if (r.status === 422) {
+                setMsg(`Needs clarification: ${((d.reasons as string[]) ?? []).join("; ")}`);
+                return;
+              }
+              if (!r.ok) {
+                setMsg(`Check failed: ${(d.error as string) || r.status}`);
+                return;
+              }
+              setIntakeId(String(d.intakeId));
+              setBrief(d.brief as BriefView);
+              if (d.verdict === "ask") {
+                setQuestions(d.questions as typeof questions);
+                setPhase("questions");
+              } else {
+                setRecommendation("accept");
+                setPhase("brief");
+              }
+            }}
+          >
+            <div>
+              <label className={labelCls}>What are you building?</label>
+              <textarea
+                className={`${inputCls} w-full`}
+                rows={3}
+                required
+                placeholder="a todo list with React, to learn React"
+                value={form.idea}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    idea: e.target.value,
+                  })
+                }
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-4 max-md:grid-cols-1">
+              <div>
+                <label className={labelCls}>Goals (optional, one per line)</label>
+                <textarea
+                  className={`${inputCls} w-full`}
+                  rows={3}
+                  placeholder="learn React by shipping one working app"
+                  value={form.goals}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      goals: e.target.value,
+                    })
+                  }
+                />
+              </div>
+              <div>
+                <label className={labelCls}>Who will use it? (optional)</label>
+                <textarea
+                  className={`${inputCls} w-full`}
+                  rows={3}
+                  placeholder="just me, on my laptop"
+                  value={form.targetUsers}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      targetUsers: e.target.value,
+                    })
+                  }
+                />
+              </div>
+              <div>
+                <label className={labelCls}>Domain (optional)</label>
+                <input
+                  className={`${inputCls} w-full`}
+                  placeholder="personal productivity"
+                  value={form.domain}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      domain: e.target.value,
+                    })
+                  }
+                />
+              </div>
+              <div>
+                <label className={labelCls}>Limitations (optional, one per line)</label>
+                <textarea
+                  className={`${inputCls} w-full`}
+                  rows={3}
+                  placeholder={"local-only\nno accounts"}
+                  value={form.limitations}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      limitations: e.target.value,
+                    })
+                  }
+                />
+              </div>
+            </div>
+            <div className="grid grid-cols-3 gap-4 max-md:grid-cols-1">
+              <div>
+                <label className={labelCls}>Project id (lowercase, digits, dashes)</label>
+                <input
+                  className={`${inputCls} w-full`}
+                  required
+                  placeholder="my-app"
+                  value={form.id}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      id: e.target.value,
+                    })
+                  }
+                />
+              </div>
+              <div>
+                <label className={labelCls}>Display name (optional)</label>
+                <input
+                  className={`${inputCls} w-full`}
+                  value={form.name}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      name: e.target.value,
+                    })
+                  }
+                />
+              </div>
+              <div>
+                <label className={labelCls}>Template / stack</label>
+                <select
+                  className={`${inputCls} w-full`}
+                  value={form.template}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      template: e.target.value,
+                    })
+                  }
+                >
+                  {templates.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name} — {t.verifyCommand}
+                    </option>
+                  ))}
+                </select>
+                {templates
+                  .filter((t) => t.id === form.template)
+                  .map((t) => (
+                    <p key={t.id} className="text-muted">
+                      Pros: {t.pros.join("; ")}. Cons: {t.cons.join("; ")}.
+                    </p>
+                  ))}
+              </div>
+              <div>
+                <label className={labelCls}>Parent folder</label>
+                <input
+                  className={`${inputCls} w-full`}
+                  required
+                  value={form.parentPath}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      parentPath: e.target.value,
+                    })
+                  }
+                />
+              </div>
+              <div>
+                <label className={labelCls}>How do you test it?</label>
+                <select
+                  className={`${inputCls} w-full`}
+                  value={form.testMode}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      testMode: e.target.value,
+                    })
+                  }
+                >
+                  <option value="dev">Run it — interactive dev mode</option>
+                  <option value="checks">Automated checks only (tests/build)</option>
+                  <option value="push-only">
+                    No way to run it — just make changes, I test &amp; push
+                  </option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <button className={btnCls} disabled={busy}>
+                {busy ? "Checking…" : "Sense-check this idea"}
+              </button>
+            </div>
+          </form>
+        </Surface>
+      )}
+      {phase === "questions" && (
+        <Surface surface="elevated" className="border p-6">
+          <h3>Before we create this — a few challenges</h3>
+          {questions.map((q) => (
+            <div key={q.area} className="my-3">
+              <b>[{q.area}]</b> {q.question}
+              <p className="text-muted">
+                Pros of your selection: {q.pros.join("; ") || "—"}. Cons: {q.cons.join("; ") || "—"}
+                .
+              </p>
+            </div>
+          ))}
+          <label className={labelCls}>Your answers</label>
+          <textarea
+            className={`${inputCls} w-full`}
+            rows={5}
+            value={answers}
+            onChange={(e) => setAnswers(e.target.value)}
+            placeholder="to learn React, local-only, just for me"
+          />
+          <div className="flex gap-2 my-3">
+            <button
+              className={btnCls}
+              disabled={busy || !answers.trim()}
+              onClick={() => void doAnswer(false)}
+            >
+              Answer &amp; review brief
+            </button>
+            <button
+              className={btnCls}
+              disabled={busy || !answers.trim()}
+              onClick={() => void doAnswer(true)}
+            >
+              Create anyway (override)
+            </button>
+            <button
+              className={btnCls}
+              disabled={busy}
+              onClick={() => void doConfirm("abandon", false)}
+            >
+              Abandon
+            </button>
+          </div>
+        </Surface>
+      )}
+      {phase === "brief" && brief && (
+        <Surface surface="elevated" className="border p-6">
+          <h3>Review the brief</h3>
+          {recommendation && <p>Recommendation: {recommendation}</p>}
+          <p>
+            <b>Idea:</b> {brief.idea}
+          </p>
+          <p>
+            <b>Purpose:</b> {brief.purpose || "—"}
+          </p>
+          <p>
+            <b>Goals</b> ({brief.sheet.goalsSource}): {brief.sheet.goals.join("; ") || "—"}
+          </p>
+          <p>
+            <b>Who will use it</b> ({brief.sheet.targetUsersSource}):{" "}
+            {brief.sheet.targetUsers || "—"}
+          </p>
+          <p>
+            <b>Domain</b> ({brief.sheet.domainSource}): {brief.sheet.domain || "—"}
+          </p>
+          <p>
+            <b>Limitations</b> ({brief.sheet.limitationsSource}):{" "}
+            {brief.sheet.limitations.join("; ") || "—"}
+          </p>
+          <label>
+            <input
+              type="checkbox"
+              checked={approved}
+              onChange={(e) => setApproved(e.target.checked)}
+            />{" "}
+            Approve goals &amp; brief sheet
+          </label>
+          <div className="flex gap-2 my-3">
+            <button
+              className={btnCls}
+              disabled={busy}
+              onClick={() => void doConfirm("accept", approved)}
+            >
+              Accept brief &amp; create
+            </button>
+            <button className={btnCls} disabled={busy} onClick={() => setPhase("intake")}>
+              Edit brief
+            </button>
+            <button
+              className={btnCls}
+              disabled={busy}
+              onClick={() => void doConfirm("override", true)}
+            >
+              Create anyway (override)
+            </button>
+            <button
+              className={btnCls}
+              disabled={busy}
+              onClick={() => void doConfirm("abandon", false)}
+            >
+              Abandon
+            </button>
+          </div>
+        </Surface>
+      )}
+      {phase === "created" && (
+        <Surface surface="elevated" className="border p-6">
+          <h3>Created {createdId}</h3>
+          {warning && (
+            <p className="text-danger font-bold">
+              Warning: {warning}{" "}
+              <button
+                className={btnCls}
+                onClick={() =>
+                  void api(`/api/projects/${encodeURIComponent(createdId)}/install`, {
+                    method: "POST",
+                  })
+                }
+              >
+                Retry install
+              </button>
+            </p>
+          )}
+          <p>
+            Scout is gathering info about the codebase. Open the project to review its suggestions
+            and state your first task.
+          </p>
+          <button className={btnCls} onClick={() => onDone(createdId)}>
+            Open project
+          </button>
+        </Surface>
+      )}
+      <p>{msg}</p>
+    </div>
+  );
+}
+
 // Register flow: minimal intake (id, folder, name, test mode), then a
 // scout agent inspects the codebase and proposes description, rules,
 // SME soul and developer soul — accepted field by field, never applied
@@ -5479,6 +5962,7 @@ export default function App() {
   const taskId = taskMatch?.params.taskId ?? null;
   const routeProjectId = projectMatch?.params.projectId ?? null;
   const isRegister = location.pathname === "/register";
+  const isCreate = location.pathname === "/create";
   const isNewTask = location.pathname === "/state-task";
   const [capacity, setCapacity] = useState<Capacity | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -5736,8 +6220,8 @@ export default function App() {
     requests.map((r) => r.key).join("|"),
   ]);
   const goHome = () => navigate("/");
-  const goView = (v: "register" | "task") =>
-    navigate(v === "register" ? "/register" : "/state-task");
+  const goView = (v: "register" | "create" | "task") =>
+    navigate(v === "register" ? "/register" : v === "create" ? "/create" : "/state-task");
   const startTour = useCallback(() => {
     const d = driver({
       showProgress: true,
@@ -5875,6 +6359,13 @@ export default function App() {
             onClick={() => goView("register")}
           >
             Register project folder
+          </button>
+          <button
+            data-testid="nav-create"
+            className={navCls(isCreate)}
+            onClick={() => goView("create")}
+          >
+            Create project
           </button>
           <button
             id="tour-nav-settings"
@@ -6047,6 +6538,11 @@ export default function App() {
           ) : isRegister ? (
             <RegisterView
               projects={projects}
+              refresh={refresh}
+              onDone={(id) => navigate(`/projects/${encodeURIComponent(id)}`)}
+            />
+          ) : isCreate ? (
+            <CreateView
               refresh={refresh}
               onDone={(id) => navigate(`/projects/${encodeURIComponent(id)}`)}
             />

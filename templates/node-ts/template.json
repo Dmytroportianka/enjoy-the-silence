@@ -1,0 +1,15 @@
+{
+  "id": "node-ts",
+  "name": "Node + TypeScript",
+  "description": "Minimal Node TypeScript project",
+  "stack": "npm",
+  "verifyCommand": "npm run verify",
+  "pros": [
+    "Largest JS ecosystem and hiring pool",
+    "Runs anywhere Node runs"
+  ],
+  "cons": [
+    "Needs a build/test toolchain assembled from parts",
+    "Slower cold start than Bun"
+  ]
+}

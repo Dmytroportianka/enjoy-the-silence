@@ -2096,6 +2096,37 @@ async function answerPlanQuestionsInner(
     if (err instanceof WorktreePoolFullError) return queuePlanUpdate(store, task, now, "answers");
     throw err;
   }
+  try {
+    return await applyAnswersAndReview(task, opts, now, answers, settled);
+  } catch (err) {
+    // A deliberate gate ruling (plan contradicts itself) is final for
+    // this plan text: queueing would re-run into the same ruling
+    // forever, so it surfaces to the owner as before.
+    if (err instanceof Error && err.message.startsWith("planning failed:")) throw err;
+    // The answers are already recorded and settled above: a failed
+    // revision (quota, provider down, …) must never surface the same
+    // questions again. Queue a fresh planning pass instead — the
+    // dispatcher re-runs it with the settled answers when able.
+    await store
+      .appendPrompt(taskId, {
+        at: now(),
+        kind: "system",
+        text: `plan update failed: ${err instanceof Error ? err.message : String(err)} — your answers are recorded and settled and will not be asked again; the plan update is queued and re-runs automatically`,
+      })
+      .catch(() => {});
+    return queuePlanUpdate(store, task, now, "answers");
+  }
+}
+
+async function applyAnswersAndReview(
+  task: Task,
+  opts: PipelineOptions,
+  now: () => string,
+  answers: string,
+  settled: string[],
+): Promise<Task> {
+  const { store } = opts;
+  const taskId = task.id;
   const applied = await revisePlan(task, opts, {
     plan: task.plan,
     questions: task.planQuestions,
@@ -5639,9 +5670,11 @@ async function runTaskPipelineInner(taskId: string, opts: PipelineOptions): Prom
       }
     }
 
-    // Visual Review gate: screenshot diffs of new/affected pages must
-    // be approved by the owner before this may land. Runs only when
-    // reviewers and final verify passed; a bounce reuses the review loop.
+    // Visual Review: screenshots are captured and recorded when
+    // reviewers and final verify passed, but they never block landing —
+    // a finished task auto-merges into main (auto-merge policy). A
+    // bounce (missing moment spec) still reuses the review loop, since
+    // the builder has not finished its spec yet.
     if (!critiques.length) {
       const visual = await runVisualStage(task, opts, now).catch(async (err) => {
         const reason = err instanceof Error ? err.message : String(err);
@@ -5666,10 +5699,9 @@ async function runTaskPipelineInner(taskId: string, opts: PipelineOptions): Prom
           .appendPrompt(taskId, {
             at: now(),
             kind: "system",
-            text: `visual review: ${visual.reason} — parked for the owner. Open Visual Review in the task, inspect Before / After / Diff per screenshot, then Approve (lands this work) or Request changes (sends your per-screenshot comments back to the builder). Screenshots are stored outside git (factory data), never committed.`,
+            text: `visual review: ${visual.reason} — auto-merge policy: proceeding to land without owner approval. Screenshots are stored outside git (factory data), never committed; inspect Before / After / Diff in Visual Review after landing if needed.`,
           })
           .catch(() => {});
-        return store.moveTask(taskId, "needs-input", now());
       } else if (task.visualState !== "skipped") {
         await store
           .appendPrompt(taskId, {

@@ -14,6 +14,7 @@ export const PROVIDER_IDS = [
   "gemini",
   "claude",
   "codex",
+  "opencode",
 ] as const;
 export type ProviderId = (typeof PROVIDER_IDS)[number];
 
@@ -93,12 +94,13 @@ export const PROVIDERS: Record<ProviderId, ProviderDef> = {
     binary: "agy",
     output: "text",
     suggestedModels: [
-      "gemini-3-pro",
-      "gemini-3-flash",
-      "claude-sonnet-4-5",
+      "Gemini 4 Hydrogen (High)",
+      "Gemini 4 Hydrogen (XHigh)",
+      "Gemini 4 Hydrogen (Medium)",
+      "Gemini 4 Hydrogen (Low)",
     ],
-    judgmentModel: "gemini-3-pro",
-    executionModel: "gemini-3-flash",
+    judgmentModel: "Gemini 4 Hydrogen (High)",
+    executionModel: "Gemini 4 Hydrogen (Medium)",
     supportsEffort: true,
     supportsResume: true,
     buildArgs: ({ model, effort, resumeId, prompt }) => [
@@ -114,7 +116,12 @@ export const PROVIDERS: Record<ProviderId, ProviderDef> = {
             model,
           ]
         : []),
-      ...effortArgs("--effort", effort || "medium", model || "x"),
+      ...effortArgs(
+        "--effort",
+        effort || "medium",
+        model || "x",
+        !/\((High|XHigh|Medium|Low)\)$/i.test(model),
+      ),
       ...(resumeId
         ? [
             "--conversation",
@@ -211,7 +218,48 @@ export const PROVIDERS: Record<ProviderId, ProviderDef> = {
         : []),
     ],
   },
+  opencode: {
+    id: "opencode",
+    label: "OpenCode",
+    binary: "opencode",
+    output: "text",
+    suggestedModels: [
+      "opencode/deepseek-v4.1-flash",
+      "opencode-go/deepseek-v4.1-flash",
+      "opencode-go/beam-free",
+      "opencode-go/iceman-contributor-free",
+    ],
+    judgmentModel: "opencode/deepseek-v4.1-flash",
+    executionModel: "opencode/deepseek-v4.1-flash",
+    supportsEffort: false,
+    supportsResume: false,
+    buildArgs: ({ model, prompt }) => [
+      "opencode",
+      "run",
+      "--auto",
+      ...(model
+        ? [
+            "--model",
+            model,
+          ]
+        : []),
+      prompt,
+    ],
+  },
 };
+
+/**
+ * Quota bucket for a route: single-subscription CLIs share one bucket
+ * per provider, while OpenCode multiplexes independent upstream billing
+ * pools by model prefix (`opencode/...` vs `opencode-go/...`).
+ */
+export function quotaScopeForRoute(route: ProviderRoute): string {
+  if (route.provider === "opencode") {
+    const slash = route.model.indexOf("/");
+    if (slash > 0) return `opencode:${route.model.slice(0, slash)}`;
+  }
+  return route.provider;
+}
 
 export function isProviderId(value: string): value is ProviderId {
   return (PROVIDER_IDS as readonly string[]).includes(value);
@@ -449,12 +497,31 @@ function routesFor(build: ProviderId, check: ProviderId): Record<StationRole, Pr
   };
 }
 
+function uniformRoutes(provider: ProviderId, model: string): Record<StationRole, ProviderRoute> {
+  const route = (role: StationRole): ProviderRoute => ({
+    provider,
+    model,
+    effort: JUDGMENT.has(role) ? "high" : role === "outsider" ? "low" : "medium",
+  });
+  return {
+    planner: route("planner"),
+    redteam: route("redteam"),
+    sme: route("sme"),
+    coder: route("coder"),
+    outsider: route("outsider"),
+    builder: route("builder"),
+    qc: route("qc"),
+    fixer: route("fixer"),
+  };
+}
+
 const PROVIDER_LABEL: Record<ProviderId, string> = {
   muse: "Muse",
   agy: "Gemini (agy)",
   gemini: "Gemini",
   claude: "Claude",
   codex: "Codex",
+  opencode: "OpenCode",
 };
 
 /**
@@ -486,6 +553,16 @@ export function suggestedPresets(installed: ProviderId[]): StationPreset[] {
         ...DEFAULT_CRITICAL_LEVELS,
       },
     });
+    if (id === "opencode") {
+      presets.push({
+        id: "preset-opencode-free",
+        name: "OpenCode — Free LLM (beam-free)",
+        routes: uniformRoutes("opencode", "opencode-go/beam-free"),
+        critical: {
+          ...DEFAULT_CRITICAL_LEVELS,
+        },
+      });
+    }
     if (has("muse")) {
       presets.push({
         id: `preset-${id}-builds`,

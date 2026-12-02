@@ -17,6 +17,7 @@ import {
   type ProviderRoute,
   parseProviderOutput,
   presetSwitchReason,
+  quotaScopeForRoute,
   type StationPreset,
   validatePreset,
   validateRoute,
@@ -629,15 +630,21 @@ export async function runStation(card: JobCard, opts: RunOptions): Promise<Deliv
         .appendProviderOutcome(route.provider, outcome, new Date().toISOString(), preset.id)
         .catch(() => {});
     };
-    // Preset chain from the active preset onward, in the owner's order.
-    // A preset is skipped without spending a call when its route-provider
-    // is in quota backoff, or when its provider's recent outcomes reached
-    // one of the preset's critical levels (failure / provider-error rate).
+    // Preset chain from the active preset onward, in the owner's order,
+    // wrapping around to the presets before it as last-resort fallbacks.
+    // Without the wrap, a factory swapped onto the last preset can never
+    // leave it — a dead route there is probed forever. A preset is
+    // skipped without spending a call when its route-provider is in quota
+    // backoff, or when its provider's recent outcomes reached one of the
+    // preset's critical levels (failure / provider-error rate).
     const activeIdx = Math.max(
       0,
       livePresets.findIndex((x) => x.id === activePresetId),
     );
-    const ordered = livePresets.slice(activeIdx);
+    const ordered = [
+      ...livePresets.slice(activeIdx),
+      ...livePresets.slice(0, activeIdx),
+    ];
     const chain: {
       preset: StationPreset;
       route: ProviderRoute;
@@ -645,11 +652,11 @@ export async function runStation(card: JobCard, opts: RunOptions): Promise<Deliv
     const skipped: string[] = [];
     for (const preset of ordered) {
       const route = preset.routes[card.role] ?? STATION_ROUTES[card.role];
+      const scope = quotaScopeForRoute(route);
       const quotaPaused =
-        (await opts.store.providerQuotaUntil(route.provider).catch(() => "")) >
-        new Date().toISOString();
+        (await opts.store.providerQuotaUntil(scope).catch(() => "")) > new Date().toISOString();
       if (quotaPaused && preset.critical.onQuota) {
-        skipped.push(`preset "${preset.name}" quota exhausted on ${route.provider} (in backoff)`);
+        skipped.push(`preset "${preset.name}" quota exhausted on ${scope} (in backoff)`);
         continue;
       }
       const health = await opts.store.providerHealth(route.provider).catch(() => null);
@@ -680,17 +687,45 @@ export async function runStation(card: JobCard, opts: RunOptions): Promise<Deliv
     await recordOutcome(usedRoute, usedPreset, attempt);
     for (let i = 1; i < chain.length && isQuotaFailure(attempt); i++) {
       if (!usedPreset.critical.onQuota) break; // this preset's owner disabled quota swap
+      const usedScope = quotaScopeForRoute(usedRoute);
       await opts.store
-        .noteProviderQuota(
-          usedRoute.provider,
-          new Date(Date.now() + QUOTA_BACKOFF_MS).toISOString(),
-        )
+        .noteProviderQuota(usedScope, new Date(Date.now() + QUOTA_BACKOFF_MS).toISOString())
         .catch(() => {});
       const next = chain[i];
       if (!next) break;
-      // Never spend a call on a backup whose provider just exhausted.
-      if (next.route.provider === usedRoute.provider) continue;
-      failoverNote = `failover: preset "${usedPreset.name}" quota exhausted on ${usedRoute.provider} — swapped to preset "${next.preset.name}" (${next.route.provider}:${next.route.model})`;
+      // Never spend a call on a backup whose quota pool just exhausted.
+      if (quotaScopeForRoute(next.route) === usedScope) continue;
+      failoverNote = `failover: preset "${usedPreset.name}" quota exhausted on ${usedScope} — swapped to preset "${next.preset.name}" (${next.route.provider}:${next.route.model})`;
+      usedPreset = next.preset;
+      usedRoute = next.route;
+      setActivePreset(usedPreset.id); // the whole factory follows the swap
+      attempt = await attemptOnRoute(usedRoute);
+      await recordOutcome(usedRoute, usedPreset, attempt);
+    }
+    // Hard provider errors (dead model, CLI down) are not quota
+    // failures, but retrying the same dead route is the same trap: walk
+    // the remaining wrapped chain while the attempt is a provider error.
+    // Ordinary "failure" verdicts never move — the agent ran and judged,
+    // so its provider keeps the task. Each route is tried at most once.
+    const routeKey = (r: ProviderRoute) => `${r.provider}:${r.model}`;
+    const tried = new Set([
+      routeKey(usedRoute),
+    ]);
+    const isProviderError = (a: Attempt) =>
+      !isQuotaFailure(a) &&
+      a.code !== 0 &&
+      !a.parsed.completed &&
+      classifyProviderOutcome({
+        done: false,
+        timedOut: a.timedOut,
+        reply: a.parsed.reply,
+        stderr: a.stderr,
+      }) === "error";
+    for (const next of chain) {
+      if (!isProviderError(attempt)) break;
+      if (tried.has(routeKey(next.route))) continue;
+      tried.add(routeKey(next.route));
+      failoverNote = `failover: preset "${usedPreset.name}" errored (${usedRoute.provider}:${usedRoute.model}) — swapped to preset "${next.preset.name}" (${next.route.provider}:${next.route.model})`;
       usedPreset = next.preset;
       usedRoute = next.route;
       setActivePreset(usedPreset.id); // the whole factory follows the swap
@@ -700,12 +735,12 @@ export async function runStation(card: JobCard, opts: RunOptions): Promise<Deliv
     if (isQuotaFailure(attempt))
       await opts.store
         .noteProviderQuota(
-          usedRoute.provider,
+          quotaScopeForRoute(usedRoute),
           new Date(Date.now() + QUOTA_BACKOFF_MS).toISOString(),
         )
         .catch(() => {});
     else if (attempt.code === 0 || attempt.parsed.completed)
-      await opts.store.clearProviderQuota(usedRoute.provider).catch(() => {});
+      await opts.store.clearProviderQuota(quotaScopeForRoute(usedRoute)).catch(() => {});
   }
   const { stderr, code, timedOut } = attempt;
   const parsed = attempt.parsed;

@@ -123,6 +123,9 @@ restarts freely and the factory runs headless without it. State lives in
 - `demo/recordings/wizard.webm` (~22s) — wizard walkthrough, terminal window.
 - `demo/recordings/create-feature.webm` (~47s) — a multi-file status-page
   feature stated in the UI, landed after an on-camera Visual Review approval.
+- `demo/recordings/create-feature-real-logs.webm` (~92s) — a real completed
+  run replayed: the plan, dual red-team arguments, reviews, diff and retro are
+  the recorded words; every agent call is mocked.
 - `demo/recordings/switch-models.webm` (~25s) — model presets in Settings,
   including a suggested cross-family preset made active.
 - `demo/recordings/quota-failover.webm` (~34s) — the active preset's quota

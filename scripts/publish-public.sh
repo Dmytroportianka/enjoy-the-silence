@@ -36,11 +36,24 @@ else
   LEAK_PAT="$(grep -vE '^\s*(#|$)' .leak-terms | sed -E 's/[[:space:]]*#.*$//' | tr '\n' '|' | sed 's/|$//')"
   if [ -z "$LEAK_PAT" ]; then
     echo "leak grep (assembled): SKIPPED (no .leak-terms)"
-  elif grep -rniE "$LEAK_PAT" "$OUT"; then
+  # Same case-sensitive matching as leak-check.sh: some public identifiers
+  # differ from their private counterparts only by case.
+  elif grep -rnE "$LEAK_PAT" "$OUT"; then
     echo "LEAK GREP FAILED"; exit 1
   else
     echo "leak grep (assembled): clean"
   fi
 fi
-cd "$OUT" && bun install --silent && bun test && bun run typecheck
+cd "$OUT"
+# The seed is a real repository: one test asserts the seed's own HEAD/status.
+if [ ! -d .git ]; then
+  git init -q -b main
+  git add -A
+  git -c user.name="public seed" -c user.email="public@localhost" commit -qm "public seed"
+fi
+# Run each step separately: an AND-list would let a failing test slip past
+# `set -e` and print a false "ok".
+bun install --silent
+bun test
+bun run typecheck
 echo "publish smoke: ok -> $OUT"

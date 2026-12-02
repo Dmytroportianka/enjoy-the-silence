@@ -36,6 +36,8 @@ await Bun.write(
     `const prompt = process.argv[process.argv.length - 1] ?? "";`,
     `let text = "built the feature";`,
     `if (prompt.includes("Write the implementation plan")) { writeFileSync(join(process.cwd(), "PLAN-DRAFT.md"), "# Intent\\nDo it.\\n## Why\\nNeeded.\\n## Approach\\nSteps.\\n## Success criteria\\ntests pass\\n"); text = "PLAN_WRITTEN"; }`,
+    `else if (prompt.includes("Sense-check this project idea")) { const ask = prompt.includes("a todo list with React"); writeFileSync(join(process.cwd(), "SENSE.json"), JSON.stringify(ask ? { verdict: "ask", questions: [{ area: "stack", question: "Why React for this app?", pros: ["component ecosystem"], cons: ["bundle overhead"] }], brief: { idea: "a todo list with React", purpose: "", scopeIn: "", scopeOut: "", sheet: { goals: [], targetUsers: "", domain: "", limitations: [] } } } : { verdict: "accept", questions: [], brief: { idea: "a candle inventory CLI", purpose: "track stock", scopeIn: "list candles", scopeOut: "", sheet: { goals: ["track stock"], targetUsers: "me", domain: "retail inventory", limitations: ["local-only"] } } })); text = "SENSE_DONE"; }`,
+    `else if (prompt.includes("Fold the owner")) { writeFileSync(join(process.cwd(), "SENSE-ANSWER.json"), JSON.stringify({ recommendation: "accept", rationale: "learning goal is valid", brief: { idea: "a todo list with React", purpose: "learn React", scopeIn: "local todo list", scopeOut: "no sync", sheet: { goals: ["learn React by shipping one working app"], targetUsers: "just me", domain: "learning", limitations: ["local-only"] } } })); text = "SENSE_DONE"; }`,
     `else if (prompt.includes("Scout this codebase")) { writeFileSync(join(process.cwd(), "SCOUT.json"), JSON.stringify({ description: "a candle shop app", rules: "never discount over 20%", smeSoul: "You are a candle retail expert.", coderSoul: "You are a pragmatic TypeScript coder." })); text = "SCOUT_DONE"; }`,
     `else if (prompt.includes("Red-team this plan")) text = "PASS red-team ok";`,
     `else if (prompt.includes("Review as")) text = "PASS review ok";`,
@@ -1004,6 +1006,149 @@ describe("dashboard projects API (register button backend)", () => {
     };
     expect(body.project.repoPath).toBe(folder);
   }, 30_000);
+});
+
+describe("dashboard create-project API (sense-check gate)", () => {
+  const postJson = async (url: string, path: string, body: unknown) =>
+    fetch(`${url}${path}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(body),
+    });
+
+  test("check asks, answer drafts the sheet, approval blocks then creates", async () => {
+    const url = await waitUp();
+    const parent = join(base, "created-projects");
+    mkdirSync(parent, {
+      recursive: true,
+    });
+    const templates = (await (await fetch(`${url}/api/projects/create/templates`)).json()) as {
+      templates: {
+        id: string;
+      }[];
+      projectsRoot: string;
+    };
+    expect(templates.templates.map((t) => t.id)).toContain("web-react");
+    expect(templates.projectsRoot.length).toBeGreaterThan(0);
+
+    const vague = await postJson(url, "/api/projects/create/check", {
+      id: "vague-app",
+      idea: "fix it",
+      template: "bun-ts",
+      parentPath: parent,
+    });
+    expect(vague.status).toBe(422);
+    expect(existsSync(join(parent, "vague-app"))).toBe(false);
+
+    const check = await postJson(url, "/api/projects/create/check", {
+      id: "todo-created",
+      idea: "create a todo list with React",
+      template: "web-react",
+      parentPath: parent,
+    });
+    expect(check.status).toBe(200);
+    const checked = (await check.json()) as {
+      intakeId: string;
+      verdict: string;
+      questions: {
+        pros: string[];
+      }[];
+    };
+    expect(checked.verdict).toBe("ask");
+    expect(checked.questions[0]?.pros.length).toBeGreaterThan(0);
+    expect(existsSync(join(parent, "todo-created"))).toBe(false);
+
+    const answeredRes = await postJson(url, `/api/projects/create/${checked.intakeId}/answer`, {
+      answers: "to learn React, local-only, just for me",
+    });
+    expect(answeredRes.status).toBe(200);
+    const answered = (await answeredRes.json()) as {
+      brief: {
+        sheet: {
+          goals: string[];
+          targetUsers: string;
+        };
+      };
+    };
+    expect(answered.brief.sheet.goals).toEqual([
+      "learn React by shipping one working app",
+    ]);
+
+    const blocked = await postJson(url, `/api/projects/create/${checked.intakeId}/confirm`, {
+      action: "accept",
+    });
+    expect(blocked.status).toBe(400);
+    expect(existsSync(join(parent, "todo-created"))).toBe(false);
+
+    const created = await postJson(url, `/api/projects/create/${checked.intakeId}/confirm`, {
+      action: "accept",
+      briefSheetApproved: true,
+    });
+    expect(created.status).toBe(201);
+    const list = (await (await fetch(`${url}/api/projects`)).json()) as {
+      projects: {
+        id: string;
+        goals: string[];
+        online: boolean;
+      }[];
+      projectsRoot: string;
+    };
+    const mine = list.projects.find((p) => p.id === "todo-created");
+    expect(mine?.online).toBe(true);
+    expect(mine?.goals).toEqual([
+      "learn React by shipping one working app",
+    ]);
+    expect(list.projectsRoot.length).toBeGreaterThan(0);
+
+    const dupCheck = await postJson(url, "/api/projects/create/check", {
+      id: "todo-created",
+      idea: "create a todo list with React",
+      template: "web-react",
+      parentPath: parent,
+    });
+    const dupIntake = (await dupCheck.json()) as {
+      intakeId: string;
+    };
+    await postJson(url, `/api/projects/create/${dupIntake.intakeId}/answer`, {
+      answers: "to learn React, local-only, just for me",
+    });
+    const dup = await postJson(url, `/api/projects/create/${dupIntake.intakeId}/confirm`, {
+      action: "accept",
+      briefSheetApproved: true,
+    });
+    expect(dup.status).toBe(409);
+  }, 60_000);
+
+  test("abandon leaves no folder and the intake is recorded", async () => {
+    const url = await waitUp();
+    const parent = join(base, "created-projects");
+    mkdirSync(parent, {
+      recursive: true,
+    });
+    const check = await postJson(url, "/api/projects/create/check", {
+      id: "abandoned-app",
+      idea: "create a todo list with React",
+      template: "web-react",
+      parentPath: parent,
+    });
+    const checked = (await check.json()) as {
+      intakeId: string;
+    };
+    const res = await postJson(url, `/api/projects/create/${checked.intakeId}/confirm`, {
+      action: "abandon",
+    });
+    expect(res.status).toBe(200);
+    expect(existsSync(join(parent, "abandoned-app"))).toBe(false);
+    const intakes = (await (await fetch(`${url}/api/projects/create/intakes`)).json()) as {
+      intakes: {
+        id: string;
+        status: string;
+      }[];
+    };
+    expect(intakes.intakes.find((i) => i.id === checked.intakeId)?.status).toBe("abandoned");
+  }, 60_000);
 });
 
 describe("station live log (SSE)", () => {

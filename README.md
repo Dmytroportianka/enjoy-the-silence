@@ -102,8 +102,18 @@ bun run dashboard   # control room: http://localhost:4319
 bun run demo        # offline rehearsal (planted fault included)
 bun run badges      # regenerate the README/Pages badge images from real measurements
 bun run record-feature   # same rehearsal filmed: mocked Muse, dashboard, Playwright video
+bun run record-real-logs # replay a real completed run: mocked calls, real recorded words
 bun run start       # showcase page: http://localhost:4317
 ```
+
+In the dashboard, **Create project** starts a project from nothing: describe
+the app, pick a template (`templates/`), and answer the sense-check — why this
+app, who will use it, why this stack, with the selected option's pros and cons
+shown — before any folder exists. Goals, target users, domain, and limitations
+are either yours in the initial input or drafted from your answers and approved
+by you; only then is the folder scaffolded, git-initialised, registered, and
+scouted. The same flow runs headlessly: `bun run crew create my-app --idea "a
+todo list to learn React" --template web-react`.
 
 The wizard targets `incus` (throwaway), `existing` (module for your NixOS),
 `clean` (dedicated hardware — run it on that LAN machine itself so the

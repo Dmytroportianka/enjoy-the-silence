@@ -1,0 +1,15 @@
+{
+  "id": "python-cli",
+  "name": "Python CLI",
+  "description": "Minimal Python command-line project",
+  "stack": "python",
+  "verifyCommand": "python -m unittest discover",
+  "pros": [
+    "Huge standard library, fast to write",
+    "Easy to read and hire for"
+  ],
+  "cons": [
+    "No static types by default",
+    "Packaging is fragmented"
+  ]
+}

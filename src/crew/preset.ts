@@ -295,7 +295,7 @@ export function readSessionUsage(
 export const QUOTA_BACKOFF_MS = 30 * 60_000;
 export const QUOTA_PROBE_MS = 5 * 60_000;
 const QUOTA_RE =
-  /rate.?limit|usage limit|quota|too many requests|\b429\b|limit resets|exceeded your.*limit|credits exhausted/i;
+  /rate.?limit|usage limit|quota|too many requests|\b429\b|limit resets|exceeded your.*limit|credits exhausted|insufficient balance|out of credits|credit balance/i;
 /**
  * A token/usage-limit failure is not a code failure: the agent ran out
  * of allowance. Classified separately so the factory can pause and
