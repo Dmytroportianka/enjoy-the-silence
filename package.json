@@ -1,6 +1,6 @@
 {
   "name": "enjoy-the-silence",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "A software factory that starts itself: reproducible base, self-hosted Gitea, a governed Muse crew, and a control-room dashboard.",
