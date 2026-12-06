@@ -35,6 +35,7 @@ import {
   ownerQuestions,
   parseTriage,
   prepareWorktree,
+  preservationBlockers,
   ramAdvice,
   releaseWorktree,
   resolveRebaseWithAgent,
@@ -5669,6 +5670,27 @@ describe("finalize: clean worktree on finish", () => {
     expect(isAllowlistedIgnoredCarryover("my-cache-token.json")).toBe(false);
     expect(isAllowlistedIgnoredCarryover("cachebearer/data.bin")).toBe(false);
     expect(isAllowlistedIgnoredCarryover("data/auth.txt")).toBe(false);
+  });
+
+  test("an ignored dependency doc named secrets.* never blocks a slot, a real secret still does", () => {
+    const repo = mkdtempSync(join(tmpdir(), "dispatch-blockers-"));
+    const git = gitInRepo(repo);
+    git("init -q");
+    writeFileSync(join(repo, ".gitignore"), "node_modules/\nsecrets.txt\n");
+    mkdirSync(join(repo, "node_modules/bun-types/docs/runtime"), {
+      recursive: true,
+    });
+    writeFileSync(join(repo, "node_modules/bun-types/docs/runtime/secrets.mdx"), "docs\n");
+    writeFileSync(join(repo, "secrets.txt"), "token\n");
+    // Carry-over dirs are kept on reset by contract, so a doc inside one is
+    // not the owner's secret; an ignored file at the root still blocks.
+    expect(preservationBlockers(repo)).toEqual([
+      "secrets.txt",
+    ]);
+    rmSync(repo, {
+      recursive: true,
+      force: true,
+    });
   });
 
   test("releaseWorktree keeps a parked task's slot, lease and contents", async () => {

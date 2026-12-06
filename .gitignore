@@ -5,6 +5,7 @@ factory-data/
 data/
 dashboard/dist/
 .agents/
+.enjoy-worktrees/
 .leak-terms
 coverage/
 demo/recordings/

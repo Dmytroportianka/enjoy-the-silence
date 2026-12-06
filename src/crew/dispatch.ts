@@ -7206,7 +7206,7 @@ export function unrecognisedIgnoredFiles(worktree: string): string[] {
  * secret-like leftovers plus every unrecognised ignored file. Fails
  * closed — an enumeration miss or an unreadable listing blocks reuse.
  */
-function preservationBlockers(worktree: string): string[] {
+export function preservationBlockers(worktree: string): string[] {
   return [
     ...new Set([
       ...secretLeftovers(worktree),
@@ -7230,9 +7230,12 @@ function secretLeftovers(worktree: string): string[] {
   try {
     // Ignored secrets (.env, *.key under a .gitignore rule) are invisible
     // to plain status, and a reset/reuse would leak them to the next task.
+    // Dependency/build carry-over directories are excluded: they are kept
+    // by contract on reset, and a doc inside them (bun-types' secrets.mdx)
+    // must never block a slot as if it were the owner's secret.
     for (const f of git(worktree, "ls-files --others --ignored --exclude-standard").split("\n")) {
       const name = f.trim();
-      if (name && isSecretLikeFile(name)) found.add(name);
+      if (name && !isAllowlistedIgnoredCarryover(name) && isSecretLikeFile(name)) found.add(name);
     }
   } catch {
     /* no ignored listing available */
